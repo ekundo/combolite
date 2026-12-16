@@ -129,7 +129,7 @@ Lattice MachXO2 `LCMXO2-7000HE-4TG144C`. Исходники на Verilog, лиц
 
 | каталог | что |
 |---|---|
-| `fdc1793/` | ядро ВГ93 (`solegstar/FDC1793-Emul` с нашими правками; лицензия авторами не указана, подробности в `fdc1793/README.md` и [THIRD_PARTY.md](../THIRD_PARTY.md)) |
+| `fdc1793/` | ядро ВГ93 (`solegstar/FDC1793-Emul` с моими правками, [форк](https://github.com/ekundo/FDC1793-Emul); лицензия авторами не указана, подробности в `fdc1793/README.md` и [THIRD_PARTY.md](../THIRD_PARTY.md)) |
 | `boots3/` | загрузчик BOOTS v3.0 (TimSoft): `BOOTS.BIN`, вариант `BOOTSq.bin` для платы, исходник `bootq.asm`, описание и условия в `boots3/README.md` |
 
 Часть комментариев в шапках файлов ссылается на документы из внутреннего репозитория разработки (`doc/NEXT.md`, `doc/REV4-FB-MOD.md`); их в этом репозитории нет.
