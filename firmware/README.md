@@ -10,7 +10,7 @@
 | `esp32/` | проект ESP-IDF: `CMakeLists.txt`, `main/` (список файлов и `Kconfig.projbuild`), таблицы разделов, наборы настроек `sdkconfig.defaults*` |
 | `vendor/` | чужие библиотеки: `blit2` (блиттер), `micromod` (MOD), `minimp3` (MP3), `terminus` (шрифт) |
 | `../www/` | веб-интерфейс; при сборке упаковывается в раздел SPIFFS |
-| `../software/` | программы «Вектора»; при сборке вшиваются в прошивку (`SETUP.COM`, `TERM.COM`, `IRC.COM`, `GOPHER.COM`, `CLAUDE.COM`, `PLAY.COM`, `MP3.COM`, `TEXT.COM`, `TXTDEMO.COM`, `TEST.COM`) |
+| `../software/` | программы «Вектора»; при сборке вшиваются в прошивку (`SETUP.COM`, `TERM.COM`, `IRC.COM`, `GOPHER.COM`, `CLAUDE.COM`, `PLAY.COM`, `MP3.COM`, `TEST.COM`) |
 
 ## Сборка
 
