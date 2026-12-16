@@ -6,7 +6,7 @@ GNU GPL v3 ([LICENSE](LICENSE)), плата — под CERN-OHL-S v2
 
 ## ПЛИС
 
-| что | где у меня | откуда | условия |
+| что | где у нас | откуда | условия |
 |---|---|---|---|
 | подставной загрузчик `boots` v3.0 (2 КБ) | `fpga/hdl/vendor/boots3/`, постоянной в `fpga/hdl/boot_rom.v` | Тимошенко А. В. (TIMSoft), [caglrc.cc/scalar/ware/540](https://caglrc.cc/scalar/ware/540/), `boots3.zip`; sha256 `BOOTS.BIN` — `cb5a7173f4a6abbd34721eba42b13914e653720daa89f370201716983ca97d6c`. Моя правка — `BOOTSq.bin` (исходник `bootq.asm`): выбор устройства и запрос к ESP | freeware: «может распространяться свободно при условии отсутствия прямой коммерческой выгоды» (`BOOTS.TXT`, п. 1); подробности — `fpga/hdl/vendor/boots3/README.md` |
 | ядро контроллера дисковода, совместимое с КР1818ВГ93 | `fpga/hdl/vendor/fdc1793/` | IanPo (zx-pk.ru) — исходное ядро для компьютера Firefly; andykarpov — переработка для Karabas-Go; solegstar — [github.com/solegstar/FDC1793-Emul](https://github.com/solegstar/FDC1793-Emul); мои правки поверх него — [github.com/ekundo/FDC1793-Emul](https://github.com/ekundo/FDC1793-Emul); модуль CRC — генератор Easics NV | лицензия авторами не указана, шапки файлов сохранены |
@@ -51,7 +51,7 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ## Прошивка ESP
 
-| что | где у меня | откуда | условия |
+| что | где у нас | откуда | условия |
 |---|---|---|---|
 | декодер MP3 minimp3 | `firmware/vendor/minimp3/` | [github.com/lieff/minimp3](https://github.com/lieff/minimp3) | CC0 1.0, текст — `firmware/vendor/minimp3/LICENSE` |
 | проигрыватель модулей micromod | `firmware/vendor/micromod/` | Martin Cameron, [github.com/martincameron/micromod](https://github.com/martincameron/micromod) | модифицированная BSD (3 пункта), текст — `firmware/vendor/micromod/licence.txt` |
@@ -60,7 +60,7 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ## Веб-интерфейс
 
-| что | где у меня | откуда | условия |
+| что | где у нас | откуда | условия |
 |---|---|---|---|
 | Preact 10.24.3 и hooks | `www/vendor/preact.mjs`, `www/vendor/hooks.mjs` | [preactjs.com](https://preactjs.com), файлы без изменений | MIT |
 | htm 3.1.1 | `www/vendor/htm.mjs` | [github.com/developit/htm](https://github.com/developit/htm), файл без изменений | Apache-2.0 |
