@@ -1,10 +1,10 @@
-/* Xilinx Virtual Cable: JTAG по TCP для openFPGALoader с компьютера.
+/* Xilinx Virtual Cable: JTAG по TCP для openFPGALoader с мака.
  *
  * ЗАЧЕМ ЧУЖОЙ ПРОТОКОЛ, А НЕ СВОЯ ЗАЛИВКА. Записать флеш MachXO2 — это порядок
  * команд, ожиданий и опросов занятости, и ошибка в нём оставляет кристалл
  * пустым. openFPGALoader этот порядок уже знает; ему не хватает только кабеля.
  * XVC и есть кабель: три команды, и ни одной про Lattice. Плата сдвигает биты,
- * всё остальное делает компьютер.
+ * всё остальное делает мак.
  *
  * Протокол (Xilinx XAPP1251; в openFPGALoader — кабель `xvc-client`):
  *   "getinfo:"                      -> "xvcServer_v1.0:<байт на вектор>\n"
@@ -12,7 +12,9 @@
  *   "shift:"  <u32 бит> <TMS> <TDI> -> TDO
  * Числа младшим байтом вперёд, внутри байта младший бит идёт первым.
  *
- * Файл переносим: ни ESP-IDF, ни ног — только сокет и `jtag_io`.
+ * Файл переносим: ни ESP-IDF, ни ног — только сокет и `jtag_io`. Поэтому его же
+ * гоняет стенд на маке против модели TAP, и с ним же разговаривает настоящий
+ * openFPGALoader (`make -C fw run-xvc`).
  */
 #ifndef COMBO_XVC_H
 #define COMBO_XVC_H
@@ -30,7 +32,7 @@ int xvc_session(int fd, const jtag_io *io, long *shifts);
 /* Открыть на плате приём XVC на `secs` секунд, только для адреса `peer`
  * (порядок сети, как в sockaddr_in). Пока соединение живо, ноги JTAG заняты;
  * по закрытию и по истечении срока — отпущены. Повторный вызов продлевает срок.
- * Без проводов JTAG — JTAG_ENOHW (jtag_fake.c). */
+ * На маке — JTAG_ENOHW (jtag_fake.c). */
 int jtag_xvc_open(uint32_t peer, int secs);
 
 #endif

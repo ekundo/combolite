@@ -27,6 +27,9 @@
 
 enum { OTA_APP, OTA_WWW };
 
+/* Пересчитать http_www_tag по разделу www (после монтирования). */
+void ota_www_tag(void);
+
 /* Открыть приём. what — OTA_APP или OTA_WWW, len — сколько байт обещано.
  * Возвращает 0 или отрицательное. */
 int ota_begin(int what, size_t len);

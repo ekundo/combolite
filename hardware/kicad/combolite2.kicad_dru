@@ -1,0 +1,459 @@
+(version 1)
+# Правила JLCPCB для rev5 (6 слоев с 23.11.2026, 1 унция снаружи / 0,5 внутри;
+# значения druid для 4L-1oz и 6L-1oz совпадают).
+# Источник: https://github.com/Cimos/kicad-druid, файл JLCPCB/JLCPCB.kicad_dru
+# (вариант 4L-1oz), коммит 8af046d6a1839320a360a4b6790ac11eb27a78ae, взят
+# 22.11.2026. Значения -- по https://jlcpcb.com/capabilities/pcb-capabilities.
+# Ниже файл без изменений, в конце -- свои правила (раздел "own").
+#
+# Откуда числа в разделе own (сверено 22.11.2026):
+#  - страница возможностей JLCPCB (4 слоя, 1 oz): пятак до дорожки 0,1 мин.
+#    (берем общий 0,15, одно для SMD и THT -- правило druid «Pad to Trace 0,2
+#    для THT» ниже перекрыто: на странице его нет); отверстие PTH до дорожки
+#    0,28 (druid PTH to Trace), отверстие переходного до дорожки 0,2;
+#    кольцо переходного рекомендовано от 0,2 (у нас 0,6/0,2); шелкография:
+#    линия 0,15, текст 1,0; медь до кромки 0,2; перемычка маски у зеленой
+#    1 oz 0,10;
+#  - отчет JLCDFM по нашим гербера 21.11.2026 и пороги 2AMLogic/kicad-tools
+#    #8838: дорожка и зазор 0,15 (предупреждение < 0,15), шелкография до окна
+#    маски 0,2, шелкография не на переходных;
+#  - наши: FAST до чужих дорожек 0,3, SMD до пятака выводной детали 2,7.
+#
+# Custom Design Rules (DRC) for KiCad — JLCPCB: 4 layer, 1oz outer / 0.5oz inner
+#
+# Matching JLCPCB capabilities: https://jlcpcb.com/capabilities/pcb-capabilities
+#
+# This is the '4L-1oz' variant. If your order differs, use one of
+# the other variants (2L-1oz, 4L-2oz, 6L-1oz) — see the README table.
+#
+# GENERATED FILE — do not edit by hand.
+# Edit capabilities/JLCPCB.toml and run tools/generate_dru.py instead.
+#
+# KiCad documentation: https://docs.kicad.org/8.0/en/pcbnew/pcbnew.html#custom-design-rules
+
+
+# --- Drill/Hole Size ---
+
+(rule "JLCPCB: Drill Hole Size"
+	(constraint hole_size (min 0.15mm) (max 6.3mm))
+)
+
+(rule "JLCPCB: Via Hole Size"
+	(condition "A.Type == 'Via'")
+	(constraint hole_size (min 0.15mm))
+)
+
+(rule "JLCPCB: Via Annular Ring"
+	(condition "A.Type == 'Via'")
+	(constraint annular_width (min 0.05mm))
+)
+
+# Comment out if extra cost is OK.
+(rule "JLCPCB: Via diameter < 0.45mm with hole < 0.3mm adds extra cost"
+	(condition "(A.Type == 'Via') && (A.Hole < 0.3mm)")
+	(constraint via_diameter (min 0.45mm))
+)
+
+(rule "JLCPCB: PTH Hole Size"
+	(condition "A.Type == 'Pad' && A.Pad_Type == 'Through-hole' && A.isPlated()")
+	(constraint hole_size (min 0.15mm) (max 6.3mm))
+)
+
+(rule "JLCPCB: NPTH Hole Size"
+	(condition "A.Type == 'Pad' && A.Pad_Type == 'NPTH, mechanical' && !A.isPlated()")
+	(constraint hole_size (min 0.5mm))
+)
+
+(rule "JLCPCB: Castellated Hole Size"
+	(condition "A.Type == 'Pad' && A.Fabrication_Property == 'Castellated pad'")
+	(constraint hole_size (min 0.5mm))
+)
+
+(rule "JLCPCB: PTH Annular Ring"
+	(condition "A.Type == 'Pad' && A.Pad_Type == 'Through-hole' && A.isPlated()")
+	(constraint annular_width (min 0.15mm))
+)
+
+(rule "JLCPCB: NPTH Annular Ring"
+	(condition "A.Type == 'Pad' && A.Pad_Type == 'NPTH, mechanical' && !A.isPlated()")
+	(constraint annular_width (min 0.45mm))
+)
+
+# An expensive 4-Wire Kelvin Test is auto-added for holes < 0.3mm with diameter <= 0.4mm.
+(rule "JLCPCB: Avoid 4-Wire Kelvin Test"
+	(condition "(A.Type == 'Via' && A.Hole < 0.3mm && A.Diameter <= 0.4mm) || (A.Type == 'Pad' && ((A.Hole_Size_X < 0.3mm && A.Size_X <= 0.4mm) || (A.Hole_Size_Y < 0.3mm && A.Size_Y <= 0.4mm)))")
+	(constraint annular_width (min 0.125mm))
+)
+
+
+# --- Pad Size ---
+
+# JLCPCB's hard lower limit for an SMD pad. Their recommended
+# minimum is larger; this only catches pads the fab cannot make.
+(rule "JLCPCB: SMD Pad Size"
+	(condition "A.Type == 'Pad' && A.Pad_Type == 'SMD' && (A.Size_X < 0.125mm || A.Size_Y < 0.125mm)")
+	(constraint assertion "A.Size_X >= 0.125mm && A.Size_Y >= 0.125mm")
+)
+
+
+# --- VIA Support Rules ---
+
+(rule "JLCPCB: Only Throughhole VIAs are supported"
+	(condition "A.Type == 'Via'")
+	(constraint assertion "!(A.isBlindBuriedVia() || A.isMicroVia())")
+)
+
+
+# --- Slot Width ---
+
+(rule "JLCPCB: Plated Slot Width"
+	(condition "A.Type == 'Pad' && (A.Hole_Size_X != A.Hole_Size_Y) && A.isPlated()")
+	(constraint hole_size (min 0.35mm))
+)
+
+# JLCPCB: "The length of the slot should be at least 2 times of the width."
+(rule "JLCPCB: Plated Slot Length-to-width Ratio"
+	(condition "(A.Type == 'Pad')")
+	(constraint assertion "(A.Hole_Size_X == A.Hole_Size_Y) || (A.Hole_Size_X >= (2 * A.Hole_Size_Y)) || (A.Hole_Size_Y >= (2 * A.Hole_Size_X))")
+)
+
+(rule "JLCPCB: Non-Plated Slot Width"
+	(condition "A.Type == 'Pad' && (A.Hole_Size_X != A.Hole_Size_Y) && !A.isPlated()")
+	(constraint hole_size (min 1.0mm))
+)
+
+
+# --- Minimum Clearance ---
+
+(rule "JLCPCB: Via Hole to Via Hole Clearance (Different Nets)"
+	(condition "A.Type == 'Via' && B.Type == 'Via' && A.Net != B.Net")
+	(constraint hole_to_hole (min 0.2mm))
+)
+
+(rule "JLCPCB: Pad Hole to Pad Hole Clearance (Pad with Hole, Different Nets)"
+	(condition "A.Type == 'Pad' && (A.Pad_Type == 'Through-hole' || A.Pad_Type == 'NPTH, mechanical') && B.Type == 'Pad' && (B.Pad_Type == 'Through-hole' || B.Pad_Type == 'NPTH, mechanical') && A.Net != B.Net")
+	(constraint hole_to_hole (min 0.45mm))
+)
+
+# NOTE: KiCad applies the LAST matching rule, so the general "implied" rules below
+# must come before the specific ones they would otherwise override.
+
+# NOTE: This is not stated specifically, but is implied by other rules.
+(rule "JLCPCB: Via/Pad to Via/Pad Clearance (Different Nets)"
+	(condition "(A.Type == 'Pad' || A.Type == 'Via') && (B.Type == 'Pad' || B.Type == 'Via') && A.Net != B.Net")
+	(constraint clearance (min 0.127mm))
+)
+
+# NOTE: This is not stated specifically, but is implied by other rules.
+(rule "JLCPCB: Via/Pad Hole to Via/Pad Hole Clearance (Same Net)"
+	(condition "(A.Type == 'Pad' || A.Type == 'Via') && (B.Type == 'Pad' || B.Type == 'Via') && A.Net == B.Net")
+	(constraint hole_to_hole (min 0.254mm))
+)
+
+# NOTE: Inferred from the pad-to-pad hole figure; not documented by the fab.
+# A via and a plated pad on different nets are covered by neither the
+# via-to-via nor the pad-to-pad hole spacing rule; the pair involves a pad
+# hole, so the pad figure applies.
+(rule "JLCPCB: Via Hole to Pad Hole Clearance (Different Nets, inferred)"
+	(condition "((A.Type == 'Via' && B.Type == 'Pad') || (A.Type == 'Pad' && B.Type == 'Via')) && A.Net != B.Net")
+	(constraint hole_to_hole (min 0.45mm))
+)
+
+# Specific rule: must sit after the general clearance rule above to take effect.
+(rule "JLCPCB: Pad to Pad Clearance (Pad without Hole, Different Nets)"
+	(condition "A.Type == 'Pad' && (A.Pad_Type != 'Through-hole' && A.Pad_Type != 'NPTH, mechanical') && B.Type == 'Pad' && (B.Pad_Type != 'Through-hole' && B.Pad_Type != 'NPTH, mechanical') && A.Net != B.Net")
+	(constraint clearance (min 0.15mm))
+)
+
+(rule "JLCPCB: Via to Trace"
+	(condition "A.Type == 'Via' && B.Type == 'Track'")
+	(constraint hole_clearance (min 0.2mm))
+)
+
+(rule "JLCPCB: PTH to Trace"
+	(condition "A.Type == 'Pad' && A.Pad_Type == 'Through-hole' && A.isPlated() && B.Type == 'Track'")
+	(constraint hole_clearance (min 0.28mm))
+)
+
+(rule "JLCPCB: PTH to Trace (inner layer)"
+	(layer inner)
+	(condition "A.Type == 'Pad' && A.Pad_Type == 'Through-hole' && A.isPlated() && B.Type == 'Track'")
+	(constraint hole_clearance (min 0.3mm))
+)
+
+(rule "JLCPCB: NPTH to Trace"
+	(condition "A.Type == 'Pad' && A.Pad_Type == 'NPTH, mechanical' && !A.isPlated() && B.Type == 'Track'")
+	(constraint hole_clearance (min 0.2mm))
+)
+
+(rule "JLCPCB: NPTH to Copper (non-Track)"
+	(condition "A.Type == 'Pad' && A.Pad_Type == 'NPTH, mechanical' && !A.isPlated() && B.Type != 'Track'")
+	(constraint hole_clearance (min 0.2mm))
+)
+
+(rule "JLCPCB: Pad to Trace"
+	(condition "A.Type == 'Pad' && (A.Pad_Type == 'Through-hole' || A.Pad_Type == 'NPTH, mechanical') && B.Type == 'Track' && A.Net != B.Net")
+	(constraint clearance (min 0.2mm))
+)
+
+# BGA fan-out clearance. Assign BGA fan-out nets to a 'BGA' net class.
+(rule "JLCPCB: BGA to Trace"
+	(condition "A.NetClass == 'BGA' && B.Type == 'Track' && A.Net != B.Net")
+	(constraint clearance (min 0.1mm))
+)
+
+
+# --- Minimum Trace Width and Spacing ---
+
+(rule "JLCPCB: Trace Width"
+	(condition "A.Type == 'Track'")
+	(constraint track_width (min 0.09mm))
+)
+
+(rule "JLCPCB: Trace Spacing"
+	(condition "A.Type == 'Track' && B.Type == 'Track'")
+	(constraint clearance (min 0.09mm))
+)
+
+# As of KiCad 9.0.8, this incorrectly flags any kind of connection
+# between tracks (even if the track continues straight on and is just
+# split into two parts with "Break Track").
+# (rule "JLCPCB: Same-net Trace Spacing"
+# 	(condition "A.Type == 'Track' && B.Type == 'Track'")
+# 	(constraint physical_clearance (min 0.25mm))
+# )
+
+
+# --- Impedance-Controlled Net Classes ---
+#
+# WARNING: trace width/gap for a target impedance depend on YOUR stackup
+# (dielectric height, Dk, copper weight). The values below are typical
+# starting points for JLCPCB's default stackup — verify against
+# JLCPCB's impedance calculator for your actual order. Constraints use
+# (opt ...) so they guide the router without raising nuisance DRC errors;
+# tighten to (min/max) once tuned. Assign nets to these classes in
+# Board Setup > Net Classes.
+
+(rule "JLCPCB: 50R Single-Ended"
+	(condition "A.NetClass == '50R'")
+	(constraint track_width (opt 0.2mm))
+)
+
+(rule "JLCPCB: 60R_Diff Differential Pair"
+	(condition "A.NetClass == '60R_Diff'")
+	(constraint track_width (opt 0.3mm))
+	(constraint diff_pair_gap (opt 0.15mm))
+)
+
+(rule "JLCPCB: 90R_Diff Differential Pair"
+	(condition "A.NetClass == '90R_Diff'")
+	(constraint track_width (opt 0.2mm))
+	(constraint diff_pair_gap (opt 0.13mm))
+)
+
+(rule "JLCPCB: 100R_Diff Differential Pair"
+	(condition "A.NetClass == '100R_Diff'")
+	(constraint track_width (opt 0.2mm))
+	(constraint diff_pair_gap (opt 0.2mm))
+)
+
+(rule "JLCPCB: 120R_Diff Differential Pair"
+	(condition "A.NetClass == '120R_Diff'")
+	(constraint track_width (opt 0.15mm))
+	(constraint diff_pair_gap (opt 0.2mm))
+)
+
+
+# --- Legend ---
+
+(rule "JLCPCB: Minimum Line Width"
+	(layer "?.SilkS")
+	(condition "A.Type == 'Text' || A.Type == 'Text Box'")
+	(constraint text_thickness (min 0.15mm))
+)
+
+(rule "JLCPCB: Minimum Text Height"
+	(layer "?.SilkS")
+	(condition "A.Type == 'Text' || A.Type == 'Text Box'")
+	(constraint text_height (min 1mm))
+)
+
+(rule "JLCPCB: Pad to Silkscreen"
+	(condition "A.Type == 'Pad' && ((A.existsOnLayer('F.Mask') && B.Layer == 'F.SilkS') || (A.existsOnLayer('B.Mask') && B.Layer == 'B.SilkS'))")
+	(constraint silk_clearance (min 0.15mm))
+)
+
+
+# --- Board Outlines ---
+
+(rule "JLCPCB: Trace to Board Edge"
+	(condition "A.Type == 'Track'")
+	(constraint edge_clearance (min 0.2mm))
+)
+
+# --- own: свои правила rev5 ---
+
+# Шелкография на переходных разрешена (решение владельца 25.11.2026):
+# обозначение ставится вплотную к своей детали, переходные не мешают.
+# Переходные заказываются Epoxy Filled & Capped, поверхность над ними ровная,
+# и на rev4 JLC печатал шелкографию поверх переходных целиком (проверено
+# владельцем). Красный JLCDFM «Silkscreen to hole» этого не знает. Прежнее правило own: Silkscreen off vias
+# (0,15 от площадки переходного) уводило обозначения так далеко, что было не
+# понять, к чему они относятся.
+
+# Переходное не касается SMD-пятака даже своей цепи: JLCDFM видит в этом
+# переходное в пятаке (припой уходит в отверстие).
+(rule "own: Via off SMD pad"
+	(condition "A.Type == 'Via' && B.Type == 'Pad' && B.Pad_Type == 'SMD'")
+	(constraint physical_clearance (min 0.1mm))
+)
+
+# --- own: пороги JLCDFM (22.11.2026) ---
+# Источник: отчет JLCDFM по гербера rev5 21.11.2026 (doc/REVIEW-rev5.md) и
+# пороги из 2AMLogic/kicad-tools, эпик #8838. JLCDFM смотрит гербера без
+# цепей и строже страницы возможностей: предупреждение по зазору и ширине < 0,15,
+# пятак до дорожки < 0,2 (опасность < 0,1), кольцо переходного 0,15 --
+# предупреждение, шелкография до окна маски <= 0,18 -- предупреждение.
+# Правила ниже стоят после правил завода: KiCad берет последнее подходящее.
+# Нарушения физического зазора KiCad пишет под тем же кодом clearance, и при
+# переполнении счетчика ошибок clearance (сотни на старой разводке) они молча
+# пропадают: судить о правиле THT to SMD можно только по чистой плате.
+
+# 23.11.2026 шесть слоев, решение владельца «допуски без компромиссов, все
+# проверки зеленые»: берем рекомендованные значения, не минимумы.
+# Дорожка и зазор 0,15 (JLCDFM: предупреждение < 0,15; страница JLCPCB: 0,09
+# мин. для многослойных).
+(rule "own: track width"
+	(condition "A.Type == 'Track'")
+	(constraint track_width (min 0.15mm))
+)
+
+(rule "own: track spacing"
+	(condition "A.Type == 'Track' && B.Type == 'Track' && A.Net != B.Net")
+	(constraint clearance (min 0.15mm))
+)
+
+# Переходное до чужой меди 0,15 (druid «implied» 0,127 -- поднято до общего).
+(rule "own: via clearance"
+	(condition "A.Type == 'Via' && A.Net != B.Net")
+	(constraint clearance (min 0.15mm))
+)
+
+# Любой пятак до чужой дорожки 0,2 (страница JLCPCB: 0,1 мин., «stay well
+# above»; JLCDFM «Pad to line»: 14 опасностей на 0,09 и 86 предупреждений
+# по отчету 21.11.2026 при 0,127).
+# 23.11.2026 решение владельца: 0,15 вместо 0,2 (в 1,5 раза больше минимума
+# JLC 0,1). Причина: выход выводов ПЛИС с шагом 0,5. Отверстие PTH до дорожки
+# 0,35 / 0,3 внутри -- правилами ниже.
+(rule "own: pad to track"
+	(condition "A.Type == 'Pad' && B.Type == 'Track' && A.Net != B.Net")
+	(constraint clearance (min 0.15mm))
+)
+
+# Отверстие PTH до дорожки: 0,35 снаружи -- рекомендация страницы JLCPCB
+# («0.35mm is recommended, minimum 0.28mm»), 0,3 внутри («Inner layer PTH pad
+# hole to copper clearance»).
+(rule "own: PTH hole to track"
+	(condition "A.Type == 'Pad' && A.Pad_Type == 'Through-hole' && A.isPlated() && B.Type == 'Track'")
+	(constraint hole_clearance (min 0.35mm))
+)
+
+(rule "own: PTH hole to track (inner)"
+	(layer inner)
+	(condition "A.Type == 'Pad' && A.Pad_Type == 'Through-hole' && A.isPlated() && B.Type == 'Track'")
+	(constraint hole_clearance (min 0.3mm))
+)
+
+# Медь до кромки 0,3 (страница JLCPCB: 0,2 для фрезерованной кромки; берем
+# запас, как в настройках платы).
+(rule "own: copper to edge"
+	(constraint edge_clearance (min 0.3mm))
+)
+
+# Отверстие переходного не меньше 0,3: заказ владельца 23.11.2026 у JLCPCB
+# «Min via hole size/diameter 0.3mm/(0.4/0.45mm)» -- меньшие отверстия дороже.
+(rule "own: via hole"
+	(condition "A.Type == 'Via'")
+	(constraint hole_size (min 0.3mm))
+)
+
+# Кольцо переходного 0,2 (страница JLCPCB: кольцо PTH рекомендовано от 0,2;
+# JLCDFM предупреждал на 0,15). Переходное 0,7/0,3.
+# 23.11.2026 решение владельца: новые переходные 0,6/0,3, кольцо 0,15 (выход
+# ПЛИС с шагом 0,5); JLCDFM даст желтое «Annular ring», это принято.
+(rule "own: via annular ring"
+	(condition "A.Type == 'Via'")
+	(constraint annular_width (min 0.15mm))
+)
+
+# Шелкография до окна маски пятака 0,2 (порог предупреждения JLCDFM 0,18).
+(rule "own: DFM silkscreen to pad"
+	(condition "A.Type == 'Pad' && ((A.existsOnLayer('F.Mask') && B.Layer == 'F.SilkS') || (A.existsOnLayer('B.Mask') && B.Layer == 'B.SilkS'))")
+	(constraint silk_clearance (min 0.2mm))
+)
+
+# Быстрые цепи (класс FAST, gen_pcb.FAST_NETS): от дорожки FAST до любой
+# чужой дорожки 0,3. До пятаков -- общие 0,2: у ПЛИС шаг 0,5, и дорожка,
+# входящая в пятак, ближе 0,3 к соседнему пятаку по геометрии корпуса.
+(rule "own: FAST data spacing"
+	(condition "A.NetClass == 'FAST' && B.NetClass == 'FAST' && A.Type == 'Track' && B.Type == 'Track' && A.Net != B.Net")
+	(constraint clearance (min 0.2mm))
+)
+
+# 24.11.2026 решение координатора: FAST до не-FAST 0,3; такты (SD_CLK*,
+# ESP_SCK*, PS_SCLK*, CLK50, TCK) до чего угодно, включая другие FAST, 0,3;
+# линии данных FAST между собой 0,2 (правило выше). Причина: данные одной шины
+# защелкиваются по своему такту, перекрестные помехи данные-данные неопасны,
+# опасны помехи на такт.
+(rule "own: FAST track spacing"
+	(condition "A.Type == 'Track' && B.Type == 'Track' && A.Net != B.Net && ((A.NetClass == 'FAST' && B.NetClass != 'FAST') || A.NetName == 'SD_CLK' || A.NetName == 'SD_CLK_A1' || A.NetName == 'ESP_SCK' || A.NetName == 'ESP_SCK_A1' || A.NetName == 'PS_SCLK' || A.NetName == 'PS_SCLK_M' || A.NetName == 'CLK50' || A.NetName == 'TCK' || B.NetName == 'SD_CLK' || B.NetName == 'SD_CLK_A1' || B.NetName == 'ESP_SCK' || B.NetName == 'ESP_SCK_A1' || B.NetName == 'PS_SCLK' || B.NetName == 'PS_SCLK_M' || B.NetName == 'CLK50' || B.NetName == 'TCK')")
+	(constraint clearance (min 0.3mm))
+)
+
+# 24.11.2026 решение координатора: TDI, TDO, TMS выведены из FAST (JTAG по XVC
+# на единицах МГц, им можно на внутренние слои). TCK остается тактом: 0,3 до
+# всего, кроме своих линий JTAG -- до TDI/TDO/TMS 0,2 (одна шина, одна
+# синхронизация). Правило стоит после общего, KiCad берет последнее подходящее.
+(rule "own: TCK to own JTAG"
+	(condition "A.Type == 'Track' && B.Type == 'Track' && ((A.NetName == 'TCK' && (B.NetName == 'TDI' || B.NetName == 'TDO' || B.NetName == 'TMS')) || (B.NetName == 'TCK' && (A.NetName == 'TDI' || A.NetName == 'TDO' || A.NetName == 'TMS')))")
+	(constraint clearance (min 0.2mm))
+)
+
+# SMD-пятак не ближе 2,7 мм к пятаку выводной детали (любые цепи, любые
+# стороны). Порог предупреждения JLCDFM «THT to SMD» по 2AMLogic/kicad-tools
+# #8838; отчет JLCDFM 21.11.2026 по rev5: 13 опасностей на 1,5 мм и 43
+# предупреждения. Решение владельца 22.11.2026: 2,7. Свои пятаки корпуса не
+# считаются (модуль ESP с тепловыми отверстиями, розетка USB с ножками).
+# Исключение -- пара разъемов XS9 (USB, SMD-контакты) и XS4 (гнездо звука):
+# разъемы не двигаем, между ними 1,6 мм.
+(rule "own: THT to SMD"
+	(condition "A.Type == 'Pad' && A.Pad_Type == 'SMD' && B.Type == 'Pad' && B.Pad_Type == 'Through-hole' && A.Parent != B.Parent && !(A.memberOfFootprint('XS9') && B.memberOfFootprint('XS4'))")
+	(constraint physical_clearance (min 2.7mm))
+)
+
+# Заливки держатся от дорожек FAST на 0,3, как чужие дорожки (own: FAST track
+# spacing). 23.11.2026 -- ради заливки GND на лице и изнанке (gnd_pour.py), она
+# снята 25.11.2026; правило осталось для заливок P5V на Sig1/Sig2 и плоскостей.
+(rule "own: FAST to zone"
+	(condition "A.NetClass == 'FAST' && A.Type == 'Track' && B.Type == 'Zone' && A.Net != B.Net")
+	(constraint clearance (min 0.3mm))
+)
+
+# 23.11.2026 решение владельца: в зоне ПЛИС (габарит DD1 плюс 3 мм, rule area
+# «fpga_fast», ставит scripts/fpga_zone.py) FAST до чужих дорожек 0,2, дальше
+# 0,3. Причина: выход выводов ПЛИС с шагом 0,5. Правило стоит после общего
+# FAST 0,3: KiCad берет последнее подходящее.
+(rule "own: FAST track spacing at FPGA"
+	(condition "A.NetClass == 'FAST' && A.Type == 'Track' && B.Type == 'Track' && A.Net != B.Net && A.intersectsArea('fpga_fast')")
+	(constraint clearance (min 0.2mm))
+)
+
+# 25.11.2026: лапки экрана XS9 (USB) стоят у нижней кромки, и к заливке GND на
+# лице с тепловым разрывом подходила одна спица из двух (starved_thermal). Лапка
+# экрана -- не сигнал и не мелкий вывод, ей сплошное соединение с заливкой.
+# Заливку с лица в тот же день сняли; правило держит сплошное соединение с
+# плоскостью GND на In1.
+(rule "own: XS9 shield solid to GND pour"
+	(condition "A.Type == 'Pad' && A.memberOfFootprint('XS9') && A.NetName == 'GND' && A.Pad_Type == 'Through-hole'")
+	(constraint zone_connection solid)
+)

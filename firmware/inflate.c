@@ -1,8 +1,24 @@
-/* Распаковка deflate. Описание -- inflate.h; алгоритм -- RFC 1951, раздел 3.2. */
+/* Распаковка deflate. Описание — inflate.h; алгоритм — RFC 1951, раздел 3.2. */
 
 #include "inflate.h"
 
+#include <stdlib.h>
 #include <string.h>
+
+/* Таблица Хаффмана в каноническом виде: сколько кодов каждой длины и знаки по
+ * порядку кодов. */
+typedef struct {
+    uint16_t count[16];
+    uint16_t sym[320];
+} huff_t;
+
+/* Таблицы — из кучи на время распаковки (17.11.2026): статикой они держали
+ * 3,7 КБ внутренней памяти всегда, а распаковка — только при скачивании
+ * списка BBS. */
+typedef struct {
+    huff_t  lit, dist, cl;
+    uint8_t len[320];
+} tabs_t;
 
 typedef struct {
     const uint8_t *in;
@@ -15,14 +31,8 @@ typedef struct {
     int (*put)(uint8_t, void *);
     void *arg;
     int stop;
+    tabs_t *t;
 } st_t;
-
-/* Таблица Хаффмана в каноническом виде: сколько кодов каждой длины и знаки по
- * порядку кодов. */
-typedef struct {
-    uint16_t count[16];
-    uint16_t sym[320];
-} huff_t;
 
 static int bit(st_t *s, int need)
 {
@@ -107,36 +117,31 @@ static int codes(st_t *s, const huff_t *lit, const huff_t *dist)
 
 static int fixed(st_t *s)
 {
-    static huff_t lit, dist;
-    static int ready;
-    if (!ready) {
-        uint8_t len[288];
-        int i;
-        for (i = 0; i < 144; i++) len[i] = 8;
-        for (; i < 256; i++) len[i] = 9;
-        for (; i < 280; i++) len[i] = 7;
-        for (; i < 288; i++) len[i] = 8;
-        build(&lit, len, 288);
-        for (i = 0; i < 30; i++) len[i] = 5;
-        build(&dist, len, 30);
-        ready = 1;
-    }
-    return codes(s, &lit, &dist);
+    uint8_t *len = s->t->len;
+    int i;
+    for (i = 0; i < 144; i++) len[i] = 8;
+    for (; i < 256; i++) len[i] = 9;
+    for (; i < 280; i++) len[i] = 7;
+    for (; i < 288; i++) len[i] = 8;
+    build(&s->t->lit, len, 288);
+    for (i = 0; i < 30; i++) len[i] = 5;
+    build(&s->t->dist, len, 30);
+    return codes(s, &s->t->lit, &s->t->dist);
 }
 
 static int dynamic(st_t *s)
 {
     static const uint8_t order[19] = { 16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15 };
-    static uint8_t len[320];                /* статические: стек задачи модема на ESP мал */
-    static huff_t lit, dist, cl;
+    uint8_t *len = s->t->len;               /* не на стеке: стек задачи модема на ESP мал */
+    huff_t *lit = &s->t->lit, *dist = &s->t->dist, *cl = &s->t->cl;
     int nlen = bit(s, 5) + 257, ndist = bit(s, 5) + 1, ncode = bit(s, 4) + 4, i;
     if (s->err || nlen > 286 || ndist > 30) return -1;
-    memset(len, 0, sizeof len);
+    memset(len, 0, sizeof s->t->len);
     for (i = 0; i < ncode; i++) len[order[i]] = (uint8_t)bit(s, 3);
-    build(&cl, len, 19);
+    build(cl, len, 19);
     i = 0;
     while (i < nlen + ndist) {
-        int sym = decode(s, &cl), rep, v;
+        int sym = decode(s, cl), rep, v;
         if (sym < 0) return -1;
         if (sym < 16) { len[i++] = (uint8_t)sym; continue; }
         if (sym == 16) { if (!i) return -1; v = len[i - 1]; rep = 3 + bit(s, 2); }
@@ -145,38 +150,48 @@ static int dynamic(st_t *s)
         if (s->err || i + rep > nlen + ndist) return -1;
         while (rep--) len[i++] = (uint8_t)v;
     }
-    build(&lit, len, nlen);
-    build(&dist, len + nlen, ndist);
-    return codes(s, &lit, &dist);
+    build(lit, len, nlen);
+    build(dist, len + nlen, ndist);
+    return codes(s, lit, dist);
+}
+
+static int inflate_in(st_t *s)
+{
+    int last, type, r;
+
+    do {
+        last = bit(s, 1);
+        type = bit(s, 2);
+        if (s->err) return -1;
+        if (type == 0) {                        /* без сжатия: до байта, длина и её дополнение */
+            unsigned len, nlen;
+            s->bits = 0; s->nbits = 0;
+            if (s->pos + 4 > s->n) return -1;
+            len = (unsigned)(s->in[s->pos] | s->in[s->pos + 1] << 8);
+            nlen = (unsigned)(s->in[s->pos + 2] | s->in[s->pos + 3] << 8);
+            s->pos += 4;
+            if ((len ^ 0xFFFF) != nlen || s->pos + len > s->n) return -1;
+            while (len-- && !s->stop) out(s, s->in[s->pos++]);
+            r = 0;
+        } else if (type == 1) r = fixed(s);
+        else if (type == 2) r = dynamic(s);
+        else return -1;
+        if (r || s->err) return -1;
+        if (s->stop) return 0;
+    } while (!last);
+    return 0;
 }
 
 int inflate_raw(const uint8_t *in, size_t n, uint8_t *window,
                 int (*put)(uint8_t b, void *arg), void *arg)
 {
     st_t s;
-    int last, type, r;
+    int r;
 
     memset(&s, 0, sizeof s);
     s.in = in; s.n = n; s.win = window; s.put = put; s.arg = arg;
-    do {
-        last = bit(&s, 1);
-        type = bit(&s, 2);
-        if (s.err) return -1;
-        if (type == 0) {                        /* без сжатия: до байта, длина и её дополнение */
-            unsigned len, nlen;
-            s.bits = 0; s.nbits = 0;
-            if (s.pos + 4 > s.n) return -1;
-            len = (unsigned)(s.in[s.pos] | s.in[s.pos + 1] << 8);
-            nlen = (unsigned)(s.in[s.pos + 2] | s.in[s.pos + 3] << 8);
-            s.pos += 4;
-            if ((len ^ 0xFFFF) != nlen || s.pos + len > s.n) return -1;
-            while (len-- && !s.stop) out(&s, s.in[s.pos++]);
-            r = 0;
-        } else if (type == 1) r = fixed(&s);
-        else if (type == 2) r = dynamic(&s);
-        else return -1;
-        if (r || s.err) return -1;
-        if (s.stop) return 0;
-    } while (!last);
-    return 0;
+    if (!(s.t = malloc(sizeof *s.t))) return -1;
+    r = inflate_in(&s);
+    free(s.t);
+    return r;
 }

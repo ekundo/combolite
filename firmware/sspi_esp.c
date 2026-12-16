@@ -1,15 +1,18 @@
-/* SSPI к ПЛИС: ноги ESP32-S3, программный SPI в режиме 0.
+/* SSPI к ПЛИС на rev4: ноги ESP32-S3, программный SPI в режиме 0.
  *
- * Выводы: IO4 CSSPIN, IO5 MCLK/CCLK, IO6 SI, IO7 SO, IO15 SN. Вне прошивки все
- * они входы: SN и CSSPIN держат наверху R106 и R107 на плате, а ПЛИС с
- * SLAVE_SPI_PORT=ENABLE считает порт своим и без нас.
+ * Выводы — scripts/netlist.py, A1: IO4 CSSPIN, IO5 MCLK/CCLK, IO6 SI, IO7 SO,
+ * IO15 SN. Вне прошивки все они входы: SN и CSSPIN держат наверху R106 и R107
+ * на плате, а ПЛИС с SLAVE_SPI_PORT=ENABLE считает порт своим и без нас.
  *
  * ПРОГРАММНЫЙ, А НЕ КОНТРОЛЛЕР SPI. Оба контроллера общего назначения у S3
- * уже при деле или не нужны (рабочий SPI к ПЛИС -- FSPI), а скорость здесь
- * роли не играет: страница -- 20 байт и 200 мкс записи, весь образ -- около
- * секунды сдвига. Зато фронты видны в коде, и CSSPIN, который TN велит
+ * уже при деле или не нужны (рабочий SPI к ПЛИС — FSPI), а скорость здесь
+ * роли не играет: страница — 20 байт и 200 мкс записи, весь образ rev4 —
+ * около секунды сдвига. Зато фронты видны в коде, и CSSPIN, который TN велит
  * держать снятым при опущенном SN, не забудется. */
 
+#include "sdkconfig.h"
+/* SSPI к ПЛИС — только rev4; у rev5 на этих ногах JTAG (jtag_esp.c). */
+#if !defined(CONFIG_COMBO_REV5)
 #include "fpga.h"
 
 #include "driver/gpio.h"
@@ -45,7 +48,7 @@ static uint8_t shift(uint8_t out)
     for (b = 7; b >= 0; b--) {
         gpio_set_level(PIN_SI, (out >> b) & 1);
         half();
-        /* SO выставлен кристаллом по прошлому спаду; берём его до фронта --
+        /* SO выставлен кристаллом по прошлому спаду; берём его до фронта —
          * это и есть чтение по фронту в режиме 0. */
         in = (uint8_t)(in << 1 | gpio_get_level(PIN_SO));
         gpio_set_level(PIN_CCLK, 1);
@@ -94,7 +97,7 @@ const sspi_io *fpga_io_claim(void)
     };
     const gpio_config_t ins = { .pin_bit_mask = 1ULL << PIN_SO, .mode = GPIO_MODE_INPUT };
 
-    /* Уровни -- до включения выходов: SN не должен мигнуть вниз. */
+    /* Уровни — до включения выходов: SN не должен мигнуть вниз. */
     gpio_set_level(PIN_SN, 1);
     gpio_set_level(PIN_CSSPIN, 1);
     gpio_set_level(PIN_CCLK, 0);
@@ -117,3 +120,5 @@ void fpga_io_release(void)
 }
 
 int fpga_io_extra(char *out, int max) { (void)out; (void)max; return 0; }
+
+#endif

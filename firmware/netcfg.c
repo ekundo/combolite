@@ -15,14 +15,15 @@
 #define K_PASS "pass"
 /* Признак «сеть выбирал человек». Отдельно от имени, потому что пустое имя —
    это тоже его выбор: «не подключайся никуда, жди указаний». Без этого
-   признака пустое имя было бы неотличимо от ненастроенной платы. */
+   признака пустое имя было неотличимо от ненастроенной платы. */
 #define K_SET  "netset"
+#define K_UI   "ui"
 
 int netcfg_plan(int state, int builtin)
 {
-    /* Забытая сеть — решение человека, и зашитая его не отменяет. Правило
-       «нет сохранённой — возьми зашитую» обязано отличать «ещё не решали» от
-       «решили никуда не подключаться». */
+    /* Забытая сеть — решение человека, и зашитая его не отменяет. Это и был
+       тот самый промах: правило «нет сохранённой — возьми зашитую» не отличало
+       «ещё не решали» от «решили никуда не подключаться». */
     if (state == NETCFG_FORGOTTEN) return NETPLAN_SETUP;
     if (state == NETCFG_HAVE)      return NETPLAN_SAVED;
     return builtin ? NETPLAN_BUILTIN : NETPLAN_SETUP;
@@ -77,7 +78,28 @@ int netcfg_forget(void)
     return netcfg_save("", "");
 }
 
-#else   /* без ESP-IDF хранить негде */
+int netcfg_ui_get(void)
+{
+    nvs_handle_t h;
+    uint8_t ui = 0;
+    if (nvs_open(NS, NVS_READONLY, &h) != ESP_OK) return 0;
+    if (nvs_get_u8(h, K_UI, &ui) != ESP_OK) ui = 0;
+    nvs_close(h);
+    return ui;
+}
+
+int netcfg_ui_set(int ui)
+{
+    nvs_handle_t h;
+    esp_err_t e = nvs_open(NS, NVS_READWRITE, &h);
+    if (e != ESP_OK) return -1;
+    e = nvs_set_u8(h, K_UI, (uint8_t)ui);
+    if (e == ESP_OK) e = nvs_commit(h);
+    nvs_close(h);
+    return e == ESP_OK ? 0 : -1;
+}
+
+#else   /* стенд: хранить негде, да и незачем — проверяется здесь решение */
 
 int netcfg_load(char *ssid, size_t ssid_max, char *pass, size_t pass_max)
 {
@@ -93,5 +115,9 @@ int netcfg_save(const char *ssid, const char *pass)
 }
 
 int netcfg_forget(void) { return -1; }
+
+static int ui_mem;
+int netcfg_ui_get(void) { return ui_mem; }
+int netcfg_ui_set(int ui) { ui_mem = ui; return 0; }
 
 #endif

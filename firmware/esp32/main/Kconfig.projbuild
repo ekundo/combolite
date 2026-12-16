@@ -96,7 +96,9 @@ config COMBO_WEB_READ_ONLY
         В обычной работе выключено: смысл морды в том и есть, чтобы что-то
         положить на диск, а от случайной записи защищает окно.
 
-# ESP32-S3: модуль на плате, выводы 10..13 -- штатные выводы FSPI.
+# Два кристалла, две разводки. Классический ESP32 — плата №1 (rev2), модуль на
+# проводах к XS6, VSPI на своих выводах IOMUX. ESP32-S3 — rev4: модуль на
+# плате, выводы 10..13 — штатные FSPI (scripts/netlist.py, A1).
 config COMBO_SPI_HOST
     int "Номер контроллера SPI"
     default 1 if IDF_TARGET_ESP32S3
@@ -104,13 +106,25 @@ config COMBO_SPI_HOST
 
 config COMBO_SPI_HZ
     int "Частота SPI, Гц"
+    default 8000000 if IDF_TARGET_ESP32S3
     default 4000000
     help
+        ESP32-S3 (rev4, rev5) — 8 МГц (02.12.2026). ESP-IDF на S3 до 8 МГц
+        читает MISO по СПАДУ SCK, а ПЛИС меняет MISO через 45..65 нс после
+        спада: бит держится от спада до спада, запас по обе стороны около
+        60 нс. С 8,9 МГц ESP-IDF читает уже по фронту, и выдача по спаду
+        опаздывает: на плате №1 (rev4) 8 МГц — 256 КБ эха без ошибок, 8,9 —
+        сдвиг на разряд. input_delay_ns этого не меняет. Выше 8 МГц нужна
+        выдача по фронту, а на 4..8 МГц она ломается — ПЛИС пришлось бы
+        различать частоты; решено не усложнять (doc/ESP.md).
+
+        Классический ESP32 (rev2, провода к XS6) — 4 МГц, как раньше:
         Предел задаёт ведомый в ПЛИС: он передискретизирует SCK на 50 МГц и
         меняет MISO через 45..65 нс после спада SCK (два-три такта плюс
         выводы), а читаем мы MISO через полпериода. Отсюда ~7,5 МГц.
-        На живой плате так и выходит: 8 МГц не работает вовсе, 7 и ниже — без
-        единой ошибки. Разбор в fpga/hdl/spi_slave.v.
+        На первой плате так и вышло: 8 МГц не работает вовсе, 7 и ниже — без
+        единой ошибки. Короткие провода предел не поднимут. Разбор в
+        hdl/spi_slave.v и doc/ESP.md.
 
         Отказ выглядит не как молчание, а как сдвиг данных на разряд: пишешь
         0x02, читаешь 0x01 или 0x03. Обманчиво тем, что 0x00 и 0xFF от сдвига
@@ -122,6 +136,7 @@ config COMBO_SPI_HZ
 
 config COMBO_FAKE_DRIVE
     bool "Привод-генератор вместо настоящего (только для замеров)"
+    depends on !COMBO_REV5
     default n
     help
         Секторы считаются на лету: заголовок винта, метки и каталоги 324 дискет.
@@ -130,23 +145,38 @@ config COMBO_FAKE_DRIVE
         живёт в памяти до перезагрузки.
 
 config COMBO_PIN_SCK
-    int "Вывод такта"
+    int "Вывод такта (rev2: XS6 контакт 3)"
     default 12 if IDF_TARGET_ESP32S3
     default 18
 config COMBO_PIN_MOSI
-    int "Вывод данных к ПЛИС"
+    int "Вывод данных к ПЛИС (rev2: XS6 контакт 4)"
     default 11 if IDF_TARGET_ESP32S3
     default 23
 config COMBO_PIN_MISO
-    int "Вывод данных от ПЛИС"
+    int "Вывод данных от ПЛИС (rev2: XS6 контакт 5)"
     default 13 if IDF_TARGET_ESP32S3
     default 19
 config COMBO_PIN_CS
-    int "Вывод выбора"
+    int "Вывод выбора (rev2: XS6 контакт 6)"
     default 10 if IDF_TARGET_ESP32S3
     default 5
 
-# SSPI конфигурации ПЛИС: им ESP прошивает флеш ПЛИС (sspi.c).
+# rev5: SD на ESP, винт и квазидиск из образов, QSPI к ПЛИС (doc/REV5.md).
+config COMBO_REV5
+    bool "Плата rev5"
+    depends on IDF_TARGET_ESP32S3
+    default n
+config COMBO_PIN_WP
+    int "QSPI: линия 2 (rev5: FSPIWP, IO14; -1 — одной линией)"
+    default 14 if COMBO_REV5
+    default -1
+config COMBO_PIN_HD
+    int "QSPI: линия 3 (rev5: FSPIHD, IO9; -1 — одной линией)"
+    default 9 if COMBO_REV5
+    default -1
+
+# SSPI конфигурации ПЛИС — только rev4: им ESP прошивает флеш ПЛИС (sspi.c).
+# В rev5 этих линий нет, IO4..IO7 заняты JTAG (ниже).
 config COMBO_PIN_SSPI_CSSPIN
     int "SSPI: CSSPIN (держится снятым)"
     depends on IDF_TARGET_ESP32S3
@@ -174,25 +204,41 @@ config COMBO_USB_MOUSE
     default y
     help
         Отчёты мыши уходят в ПЛИС пакетом C_MOUSE, машина читает их с порта
-        D4h (интерфейс KTSerg, fpga/hdl/mouse.v). Нужен USB OTG ESP32-S3.
-        Розетка и USB-Serial-JTAG делят одни выводы 19/20, поэтому вторая
-        консоль на USB у этой сборки выключена (журнал -- по WiFi и на
-        площадках UART0).
+        D4h (интерфейс KTSerg, hdl/mouse.v). Только ESP32-S3: у классического
+        ESP32 нет USB OTG. Розетка и USB-Serial-JTAG делят одни выводы 19/20,
+        поэтому вторая консоль на USB у этой сборки выключена (журнал — по
+        WiFi и на площадках UART0).
 
-# JTAG ПЛИС на плате выведен только на контрольные точки, а с ESP ПЛИС
-# прошивается по SSPI. Сборка берёт jtag_fake.c и выводы ниже не трогает
-# (у S3 26..32 -- флеш модуля).
+# JTAG к ПЛИС. rev2: паяно проводами к хвостам XS3, разбор в doc/HW.md; ноги
+# выбраны так, чтобы не задеть страповые (0, 2, 12, 15), флеш самого модуля
+# (6..11) и PSRAM у WROVER (16, 17). rev4: JTAG на контрольных точках, ПЛИС
+# шьётся по SSPI; сборка под S3 берёт jtag_fake.c и выводы не трогает (у S3
+# 26..32 — флеш). rev5: ESP шьёт ПЛИС по JTAG на IO4..IO7, бывших линиях SSPI
+# (doc/NEXT.md, 14; scripts/netlist.py, модуль A1); у S3 они не страповые.
 config COMBO_PIN_TCK
-    int "JTAG TCK (на этой плате не используется)"
+    int "JTAG TCK (rev2: XS3 контакт 3, rev5: IO4)"
+    default 4 if COMBO_REV5
     default 26
 config COMBO_PIN_TMS
-    int "JTAG TMS (на этой плате не используется)"
+    int "JTAG TMS (rev2: XS3 контакт 5, rev5: IO5)"
+    default 5 if COMBO_REV5
     default 27
 config COMBO_PIN_TDI
-    int "JTAG TDI (на этой плате не используется)"
+    int "JTAG TDI (rev2: XS3 контакт 7, rev5: IO6)"
+    default 6 if COMBO_REV5
     default 25
 config COMBO_PIN_TDO
-    int "JTAG TDO (на этой плате не используется)"
+    int "JTAG TDO (rev2: XS3 контакт 9, rev5: IO7)"
+    default 7 if COMBO_REV5
     default 33
+
+    config COMBO_BLE_PAD
+        bool "rev5: Bluetooth gamepad as the Vector joystick"
+        depends on COMBO_REV5 && BT_NIMBLE_ENABLED
+        default y
+        help
+            BLE HID host (NimBLE, esp_hidh): the first gamepad found is the
+            Vector joystick (fw/blepad_esp.c). Turned on by
+            sdkconfig.defaults.ble on top of the rev5 build.
 
 endmenu

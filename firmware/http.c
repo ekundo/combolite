@@ -1,11 +1,16 @@
 /* Сервер HTTP: API секторов и статика. Оговорки — в http.h. */
 
 #include "http.h"
+#include "sd_put.h"
+#include "serve.h"
+#include "soft.h"
+#include "dav.h"
 
 #include "ota.h"
 #include "roam.h"
 #include "ata.h"
 #include "board.h"
+#include "font866.h"
 #include "fpga.h"
 #include "auth.h"
 #include "jtag.h"
@@ -17,6 +22,9 @@
 #include <string.h>
 #include <time.h>
 #include <strings.h>       /* strncasecmp */
+#include <ctype.h>
+#include <dirent.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -27,19 +35,58 @@
 #define PATH_MAX_ 256
 #define CHUNK     512
 
-/* Кусок отдачи файла — НЕ 512.
+/* Кусок отдачи файла — НЕ 512, а весь общий буфер сервера (serve.h).
  *
  * Морда это 211 КБ, и по 512 байт она уезжала 12 секунд: 15 КБ/с, то есть
  * около тридцати посылок в секунду. Столько же, сколько даёт задержанное
  * подтверждение TCP: приёмник ждёт второй сегмент, отправитель ждёт ACK, и на
- * каждый кусок уходит около 33 мс. Сеть тут ни при чём -- заголовок приходит за
+ * каждый кусок уходит около 33 мс. Сеть тут ни при чём — заголовок приходит за
  * 0,1 с, а мелкий файл отдаётся мгновенно.
  *
  * 4 КБ это почти три сегмента по 1440, так что ждать нечего и некому. Буфер
- * СТАТИЧЕСКИЙ: у главной задачи на плате всего 8 КБ стека, и половину съедать
- * под него нельзя. Сервер однопоточный -- srv_run обходит сокеты по очереди в
- * одном цикле, -- так что делить буфер не с кем. */
-#define FILE_CHUNK 4096
+ * не на стеке: у главной задачи на плате всего 8 КБ стека. Это общий буфер
+ * сервера (17.11.2026, как rev4 32a93f2): сервер однопоточный — srv_run
+ * обходит сокеты по очереди в одном цикле, — и два ответа разом не собираются. */
+#define FILE_CHUNK SRV_BUF
+
+/* Всё, что ниже собирается в srv_buf, обязано в него влезать. */
+typedef char srv_buf_fits[PAL_LOG_BYTES <= SRV_BUF &&
+                          24 * sizeof(combo_net_t) <= SRV_BUF ? 1 : -1];
+
+char http_www_tag[17];
+/* If-None-Match текущего запроса (сервер однопоточный, см. serve.c). */
+static char req_inm[48];
+
+/* Большое тело — только при запасе памяти (17.11.2026, как rev4 cde68e0).
+ * Тело читается целиком до проверки подписи, и 32 КБ (предел) из внутренней
+ * кучи оставили бы Wi-Fi почти ничего. На rev5 оно берётся из PSRAM
+ * (big_alloc), и тогда запас — там; без PSRAM (rev4) — 12 КБ внутренней
+ * кучи сверх тела. Тела до 4 КБ (секторы, части по 2 КБ у combo.py) — как
+ * раньше. */
+/* big_alloc — и для ответов, которые собираются целиком (секторы и обход меток
+ * до 32 КБ, звук зеркала ~10 КБ, текстовый экран 4 КБ, кадр): на rev5 — из
+ * PSRAM. Обычный malloc до 16 КБ берёт сперва внутреннюю кучу
+ * (SPIRAM_MALLOC_ALWAYSINTERNAL), и зеркало экрана, спрашивающее звук много раз
+ * в секунду, дробило бы её под Wi-Fi. Сеть копирует отправляемое к себе, ей
+ * PSRAM не мешает. */
+#ifdef ESP_PLATFORM
+#include "esp_heap_caps.h"
+#define BODY_SMALL 4096
+#define BODY_KEEP  (12 * 1024)
+static void *big_alloc(size_t n)
+{
+    return heap_caps_malloc_prefer(n, 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_8BIT);
+}
+static int body_fits(long n)
+{
+    return n <= BODY_SMALL ||
+           heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM) >= (size_t)n ||
+           heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) >= (size_t)n + BODY_KEEP;
+}
+#else
+static void *big_alloc(size_t n) { return malloc(n); }
+static int body_fits(long n) { (void)n; return 1; }
+#endif
 
 /* Повторов при отъёме шины — как в net.c и по той же причине. */
 #define PREEMPT_TRIES 3
@@ -58,12 +105,29 @@ static int rd_all(int s, void *buf, size_t n)
     return 0;
 }
 
+/* Срок на один ответ (17.11.2026, как rev4 419e0c5). SO_SNDTIMEO (serve.c)
+ * ловит только полную остановку: клиент, который берёт по сегменту в несколько
+ * секунд, держал бы однопоточный сервер сколько угодно, и все прочие ждали бы.
+ * Отсчёт — от начала ответа (say). */
+#define RESP_MAX_S 60
+static uint32_t resp_t0;
+static uint32_t now_s(void);
+
 static int wr_all(int s, const void *buf, size_t n)
 {
     const uint8_t *p = buf;
     while (n) {
-        ssize_t k = send(s, p, n, 0);
-        if (k < 0) { if (errno == EINTR) continue; return -1; }
+        ssize_t k;
+        if ((uint32_t)(now_s() - resp_t0) > RESP_MAX_S) k = -1;
+        else k = send(s, p, n, 0);
+        if (k < 0) {
+            if (errno == EINTR) continue;
+            /* Недосланное бросить, а не досылать минутами после close:
+             * нулевой linger — см. close_now в serve.c. */
+            struct linger lg = { 1, 0 };
+            setsockopt(s, SOL_SOCKET, SO_LINGER, &lg, sizeof lg);
+            return -1;
+        }
         p += k; n -= (size_t)k;
     }
     return 0;
@@ -76,7 +140,10 @@ static int say(int s, int keep, int code, const char *reason, const char *type,
                long len, const char *extra)
 {
     char h[256];
-    int n = snprintf(h, sizeof h,
+    int n;
+
+    resp_t0 = now_s();
+    n = snprintf(h, sizeof h,
                      "HTTP/1.1 %d %s\r\n"
                      "Content-Type: %s\r\n"
                      "Content-Length: %ld\r\n"
@@ -85,6 +152,8 @@ static int say(int s, int keep, int code, const char *reason, const char *type,
                      "\r\n",
                      code, reason, type, len, keep ? "keep-alive" : "close",
                      extra ? extra : "");
+    if (n < 0) return -1;
+    if (n >= (int)sizeof h) n = (int)sizeof h - 1;     /* не читать за буфером */
     return wr_all(s, h, (size_t)n);
 }
 
@@ -223,6 +292,7 @@ static const char *mime(const char *path)
     if (!strcmp(d, ".png"))  return "image/png";
     if (!strcmp(d, ".ico"))  return "image/x-icon";
     if (!strcmp(d, ".woff2"))return "font/woff2";
+    if (!strcmp(d, ".woff")) return "font/woff";
     if (!strcmp(d, ".txt"))  return "text/plain; charset=utf-8";
     return "application/octet-stream";
 }
@@ -243,16 +313,27 @@ static int path_ok(const char *p)
     return i < PATH_MAX_ - 32;
 }
 
+static const char *const UI_PAGE[UI_COUNT] = { "/index.html", "/nc.html", "/win.html" };
+
+static int ui_now(const http_cfg_t *cfg)
+{
+    int ui = cfg->ui_get ? cfg->ui_get() : UI_EXPLORER;
+    return ui >= 0 && ui < UI_COUNT ? ui : UI_EXPLORER;
+}
+
 static void serve_file(int s, int keep, const http_cfg_t *cfg, const char *path)
 {
     char full[PATH_MAX_ + 64];
-    static uint8_t buf[FILE_CHUNK];
+    uint8_t *buf = srv_buf;
     FILE *f;
     long len;
 
     if (!path_ok(path)) { fail(s, keep, 400, "Bad Request", "bad path"); return; }
+    /* /m — мобильная морда (www/m.html): короткий адрес, чтобы набрать его
+     * на телефоне. Выбор морды по «/» ее не касается: телефон туда уводит
+     * сама страница (узкий экран), а компьютер остается на своей. */
     snprintf(full, sizeof full, "%s%s", cfg->root,
-             strcmp(path, "/") == 0 ? "/index.html" : path);
+             strcmp(path, "/") == 0 ? UI_PAGE[ui_now(cfg)] : strcmp(path, "/m") == 0 ? "/m.html" : path);
 
     f = fopen(full, "rb");
     if (!f) { fail(s, keep, 404, "Not Found", "no such file"); return; }
@@ -260,9 +341,41 @@ static void serve_file(int s, int keep, const http_cfg_t *cfg, const char *path)
     len = ftell(f);
     fseek(f, 0, SEEK_SET);
 
+    /* Кэш браузера (16.11.2026, из rev4-pcm 9972917). Без ETag браузер при
+     * каждом открытии морды тянул все модули заново, около 300 КБ; на rev4 под
+     * музыкой MP3 ESP не хватало кучи. Метка — хеш раздела www и длина файла:
+     * перезаливка морды меняет хеш. У «/» еще и номер морды: файл за ним
+     * выбирает настройка. no-cache — браузер спрашивает каждый раз, но ответ
+     * 304 пустой. */
+    if (http_www_tag[0]) {
+        char et[56], extra[104];
+        snprintf(et, sizeof et, "\"%s-%lx%s%d\"", http_www_tag, len,
+                 strcmp(path, "/") == 0 ? "-u" : "", strcmp(path, "/") == 0 ? ui_now(cfg) : 0);
+        if (req_inm[0] && strstr(req_inm, et)) {
+            char h[160];
+            int n = snprintf(h, sizeof h,
+                             "HTTP/1.1 304 Not Modified\r\n"
+                             "ETag: %s\r\n"
+                             "Cache-Control: no-cache\r\n"
+                             "Connection: %s\r\n\r\n",
+                             et, keep ? "keep-alive" : "close");
+            fclose(f);
+            wr_all(s, h, (size_t)n);
+            return;
+        }
+        snprintf(extra, sizeof extra, "ETag: %s\r\nCache-Control: no-cache\r\n", et);
+        if (say(s, keep, 200, "OK", mime(full), len, extra) == 0) {
+            size_t k;
+            while ((k = fread(buf, 1, FILE_CHUNK, f)) > 0)
+                if (wr_all(s, buf, k) < 0) break;
+        }
+        fclose(f);
+        return;
+    }
+
     if (say(s, keep, 200, "OK", mime(full), len, 0) == 0) {
         size_t k;
-        while ((k = fread(buf, 1, sizeof buf, f)) > 0)
+        while ((k = fread(buf, 1, FILE_CHUNK, f)) > 0)
             if (wr_all(s, buf, k) < 0) break;
     }
     fclose(f);
@@ -270,9 +383,9 @@ static void serve_file(int s, int keep, const http_cfg_t *cfg, const char *path)
 
 /* ------------------------------------------------------------------- API */
 
-/* Опознание делается ОДИН РАЗ при старте, а сюда приходит готовое: полный
- * цикл IDENTIFY с захватом шины на каждую загрузку страницы шёл бы поперёк
- * работы «Вектора». */
+/* Опознание делается ОДИН РАЗ при старте, а сюда приходит готовое. Раньше
+ * здесь стоял ata_init на каждый запрос: полный цикл IDENTIFY с захватом шины
+ * на каждую загрузку страницы, да ещё и поперёк работы «Вектора». */
 static const char *drive_word(void)
 {
     switch (ata_drive_state()) {
@@ -285,13 +398,14 @@ static const char *drive_word(void)
 
 /* Ответ, который целиком пишет сама плата: обзор эфира, журнал. Текстом, как
  * есть: это ответ ЧЕЛОВЕКУ, и раскладывать его по полям, чтобы морда собрала
- * обратно, незачем. Килобайта хватает обоим -- журнал отдаёт хвост. */
+ * обратно, незачем. Килобайта хватает обоим — журнал отдаёт хвост. */
 static void api_text(int s, int keep, int (*make)(char *, size_t),
                      const char *absent)
 {
-    static char text[4096];
-    int n = make ? make(text, sizeof text) : -1;
+    char *text = (char *)srv_buf;
+    int n = make ? make(text, SRV_BUF) : -1;
 
+    if (n >= SRV_BUF) n = SRV_BUF - 1;      /* snprintf отдаёт желаемую длину */
     if (n < 0)
         fail(s, keep, 501, "Not Implemented", absent);
     else if (say(s, keep, 200, "OK", "text/plain", n, 0) == 0)
@@ -318,7 +432,7 @@ static int api_ota(int s, int keep, const http_cfg_t *cfg, const char *path,
                    const char *hdr, const char *body, size_t body_have,
                    long body_len)
 {
-    static uint8_t chunk[2048];
+    uint8_t *chunk = srv_buf;
     int what = strcmp(path, "/api/ota/www") ? OTA_APP : OTA_WWW;
     sha256_t sum;
     uint8_t hash[SHA256_SIZE];
@@ -346,7 +460,7 @@ static int api_ota(int s, int keep, const http_cfg_t *cfg, const char *path,
         left -= (long)take;
     }
     while (left > 0) {
-        size_t want = (size_t)left < sizeof chunk ? (size_t)left : sizeof chunk;
+        size_t want = (size_t)left < SRV_BUF ? (size_t)left : SRV_BUF;
         if (rd_all(s, chunk, want) < 0) { ok = 0; keep = 0; break; }
         combo_sha256_update(&sum, chunk, want);
         /* Читать продолжаем даже после сбоя записи: недочитанное тело оставило
@@ -439,16 +553,17 @@ static void api_setup(int s, int keep, const http_cfg_t *cfg, const char *path,
     }
 
     if (!strcmp(path, "/api/setup") && !strcmp(method, "GET")) {
-        n = snprintf(out, sizeof out, "{\"setup\":true,\"secret\":\"%s\"}\n",
-                     cfg->setup_secret ? cfg->setup_secret : "");
+        n = snprintf(out, sizeof out, "{\"setup\":true,\"secret\":\"%s\",\"ui\":%d}\n",
+                     cfg->setup_secret ? cfg->setup_secret : "", ui_now(cfg));
         if (say(s, keep, 200, "OK", "application/json", n, 0) == 0)
             wr_all(s, out, (size_t)n);
         return;
     }
 
     if (!strcmp(path, "/api/setup/nets") && !strcmp(method, "GET")) {
-        static combo_net_t nets[24];
-        int k = cfg->nets ? cfg->nets(nets, (int)(sizeof nets / sizeof nets[0])) : -1;
+        /* в общем буфере сервера, а не статикой: нужен лишь в настройке */
+        combo_net_t *nets = (combo_net_t *)(void *)srv_buf;
+        int k = cfg->nets ? cfg->nets(nets, 24) : -1;
         int i;
 
         if (k < 0) { fail(s, keep, 503, "Service Unavailable", "scan failed"); return; }
@@ -472,6 +587,13 @@ static void api_setup(int s, int keep, const http_cfg_t *cfg, const char *path,
             return;
         }
         if (json_str(body, body_len, "pass", pass, sizeof pass) < 0) pass[0] = '\0';
+        /* Морда выбирается тут же, при первой настройке: строкой с номером. */
+        {
+            char ui[4];
+            if (json_str(body, body_len, "ui", ui, sizeof ui) == 0 && ui[0] >= '0' &&
+                ui[0] < '0' + UI_COUNT && !ui[1] && cfg->ui_set)
+                cfg->ui_set(ui[0] - '0');
+        }
         if (!cfg->join || cfg->join(ssid, pass) < 0) {
             fail(s, keep, 500, "Internal Server Error", "cannot store the network");
             return;
@@ -547,17 +669,42 @@ static void api_update(int s, int keep, const http_cfg_t *cfg, const char *path,
     }
 }
 
+/* Винт-папка и файлы карты (hdd_esp.c). Без карты — нет их. */
+__attribute__((weak)) const char *card_root(void) { return 0; }
+__attribute__((weak)) int fold_active(void) { return 0; }
+__attribute__((weak)) int fold_names(int (*fn)(void *ctx, int n, const char *name), void *ctx)
+{
+    (void)fn; (void)ctx;
+    return -1;
+}
+__attribute__((weak)) int fold_rescan(void) { return -1; }
+__attribute__((weak)) int fold_change(int (*fn)(void *ctx), void *ctx, const char *from, const char *to, int rescan)
+{
+    (void)from; (void)to; (void)rescan;
+    return fn(ctx);
+}
+
 static void api_info(int s, int keep, const http_cfg_t *cfg)
 {
-    /* 640, а не 512: модель и серийник у настоящего привода длинные, и с
-     * двумя счётчиками наблюдателя строка в 512 не влезает. Обрезанный JSON
-     * морда не разберёт вовсе, и выглядело бы это как «плата не отвечает». */
-    char body[1152];
+    /* 640, а не 512: два счётчика наблюдателя добавили строке под сорок байт,
+     * а модель и серийник у настоящего привода длинные. Обрезанный JSON морда
+     * не разберёт вовсе, и выглядело бы это как «плата не отвечает». */
+    /* Ответ — в общем буфере сервера (serve.h), а не на стеке главной задачи
+     * (8 КБ на весь путь от srv_run), как rev4 32a93f2. */
+    enum { BODY = SRV_BUF };
+    char *body = (char *)srv_buf;
+    /* 448: к здоровью платы добавилась внутренняя куча (iheap...), а в
+     * last_crash — адрес, задачи и трасса прошлого падения (до 208 знаков,
+     * crashlog.c); обрезанные сведения ломали бы весь JSON. static: сервер
+     * однопоточный, как и общий буфер выше. */
+    static char sys[448];
     uint16_t cc; uint8_t ch, cs;
     int n;
 
     ata_chs(&cc, &ch, &cs);
-    n = snprintf(body, sizeof body,
+    sys[0] = 0;
+    if (cfg->sys && cfg->sys(sys, sizeof sys) < 0) sys[0] = 0;
+    n = snprintf(body, BODY,
                  "{\"model\":\"%s\",\"serial\":\"%s\",\"sectors\":%u,"
                  "\"chs\":[%u,%u,%u],"
                  "\"sector_size\":%d,\"read_only\":%s,"
@@ -575,7 +722,7 @@ static void api_info(int s, int keep, const http_cfg_t *cfg)
                  "\"stb_after_max\":%u,\"stb_max\":%u,"
                  "\"vid_state\":%u,\"vid_lost\":%u,"
                  "\"stb_before_min\":%u,\"stb_before_max\":%u,"
-                 "\"firmware\":\"%s\",\"version\":\"%s\",\"setup\":%s}\n",
+                 "%s%s\"firmware\":\"%s\",\"version\":\"%s\",\"setup\":%s,\"ui\":%d}\n",
                  cfg->model ? cfg->model : "", cfg->serial ? cfg->serial : "",
                  /* Свежий объём, а не снятая при старте копия: после сброса
                   * привод переопознаётся, и число меняется. */
@@ -599,7 +746,7 @@ static void api_info(int s, int keep, const http_cfg_t *cfg)
                   * чем отказом на середине. */
                  ata_cpu_touched() ? "true" : "false",
                  ata_cpu_quiet()   ? "true" : "false",
-                 /* Сила сигнала: ноль, когда радио молчит. */
+                 /* Сила сигнала: ноль на стенде и когда радио молчит. */
                  cfg->rssi ? cfg->rssi() : 0,
                  /* Границы, по которым МОРДА красит показатель сигнала. Отдаёт
                   * их плата, а не морда знает сама, и это не педантизм: по этим
@@ -633,10 +780,10 @@ static void api_info(int s, int keep, const http_cfg_t *cfg)
                  (unsigned)ata_kvaz_diag2(0),
                  (unsigned)ata_kvaz_diag2(1),
                  (unsigned)ata_kvaz_diag2(2),
-                 /* Минимумы по НАШИМ чтениям — длина строба и число спадов
-                  * ~CAS внутри него. Установку адреса по ~ШАВВ мерить
-                  * бесполезно: защёлку 574 тактует ~ШАП, которой в ПЛИС нет
-                  * вовсе. */
+                 /* БЫЛИ adr_setup_min/adr_hold_min и оказались негодными: они
+                  * мерили ~ШАВВ, а защёлку 574 тактует ~ШАП, которой в ПЛИС нет
+                  * вовсе. Теперь здесь минимумы по НАШИМ чтениям — длина строба
+                  * и число спадов ~CAS внутри него. */
                  (unsigned)ata_kvaz_diag2(3),
                  (unsigned)ata_kvaz_diag2(4),
                  /* Сколько спадов ~RAS попало ВНУТРЬ одного строба, сверх
@@ -648,11 +795,11 @@ static void api_info(int s, int keep, const http_cfg_t *cfg)
                  /* Фаза строба и ПЕРИОДИЧНОСТЬ ВИДЕОСПАДОВ ~RAS. По документу
                   * Шашкова (1994) такт 1 каждого цикла шины — обращение
                   * видеоадаптера, значит видеоспады идут строго через 1333 нс.
-                  * Различает потоки НЕ по периоду (оба периодичны из-за READY),
-                  * а по стробу: строб принадлежит предыдущему спаду. `cpu_off` —
-                  * смещение процессорного спада от видео, оно и выдаёт подмену
-                  * потока. `vid_state`: разряд 0 захват, 1 окно, 7:4 счёт
-                  * совпадений. */
+                  * Различает потоки НЕ по периоду (оба периодичны из-за READY,
+                  * на этом провалилась первая версия), а по стробу: строб
+                  * принадлежит предыдущему спаду. `cpu_off` — смещение
+                  * процессорного спада от видео, оно и выдаёт подмену потока.
+                  * `vid_state`: разряд 0 захват, 1 окно, 7:4 счёт совпадений. */
                  (unsigned)ata_kvaz_diag3(0),
                  (unsigned)ata_kvaz_diag3(1),
                  (unsigned)ata_kvaz_diag3(2),
@@ -661,22 +808,28 @@ static void api_info(int s, int keep, const http_cfg_t *cfg)
                  (unsigned)ata_kvaz_diag3(5),
                  (unsigned)ata_kvaz_diag3(6),
                  (unsigned)ata_kvaz_diag3(7),
+                 /* время работы, причина сброса, память (main_esp.c) */
+                 sys,
+                 /* винт — папка образов /fdd (hdd_esp.c): морды заводят,
+                  * переносят и удаляют дискеты файлами (/api/sd, /api/hdd) */
+                 fold_active() ? "\"hdd\":\"fold\",\"hdd_dir\":\"/fdd\"," : "",
                  /* Из какого раздела работаем. После обновления это
                   * единственный способ убедиться, что плата поднялась с новой
                   * прошивки, а не откатилась к прежней. */
                  ota_running(),
-                 /* Версия прошивки, а не имя раздела: раздел говорит, откуда
-                  * плата загрузилась, и это полезно после обновления, но на
-                  * вопрос «что у меня стоит» не отвечает вовсе. */
+                 /* Версия прошивки, а не имя раздела. Морда показывала «ota_1»
+                  * там, где человек ждёт номер: раздел говорит, откуда плата
+                  * загрузилась, и это полезно после обновления, но на вопрос
+                  * «что у меня стоит» не отвечает вовсе. */
                  ota_version(),
                  /* Морда по этому признаку показывает не диск, а выбор сети. */
-                 cfg->setup ? "true" : "false");
+                 cfg->setup ? "true" : "false", ui_now(cfg));
     /* snprintf возвращает длину, которая ПОНАДОБИЛАСЬ БЫ. Без этой проверки
      * wr_all при переполнении читал бы за границей буфера: ответ рос вместе с
      * числом полей, а размер буфера — нет. Обрезанный JSON морда не разберёт,
      * и это правильно: молча отдать половину хуже, чем явно сломаться. */
     if (n < 0) return;
-    if (n >= (int)sizeof body) n = (int)sizeof body - 1;
+    if (n >= BODY) n = BODY - 1;
     if (say(s, keep, 200, "OK", "application/json", n, 0) == 0)
         wr_all(s, body, (size_t)n);
 }
@@ -691,7 +844,7 @@ static void api_scan(int s, int keep, uint32_t start, uint32_t stride,
     uint32_t i;
     int rc = ATA_OK;
 
-    out = malloc((size_t)count * len);
+    out = big_alloc((size_t)count * len);
     if (!out) { fail(s, keep, 503, "Service Unavailable", "out of memory"); return; }
 
     for (i = 0; i < count; i++) {
@@ -717,6 +870,47 @@ static void api_scan(int s, int keep, uint32_t start, uint32_t stride,
     free(out);
 }
 
+/* Программы «Вектора» в прошивке (soft.h): на плате — soft_esp.c, на маке —
+ * soft_none.c. Слабых заглушек здесь нет нарочно: из архива компонента ESP-IDF
+ * объект с настоящими тогда не брался бы вовсе. */
+
+static void api_soft(int s, int keep, const char *name)
+{
+    int i;
+    if (!*name) {
+        char b[512];
+        int n = snprintf(b, sizeof b, "[");
+        for (i = 0; i < soft_count() && n < (int)sizeof b - 48; i++) {
+            size_t len;
+            soft_data(i, &len);
+            n += snprintf(b + n, sizeof b - (size_t)n, "%s{\"name\":\"%s\",\"size\":%u}",
+                          i ? "," : "", soft_name(i), (unsigned)len);
+        }
+        n += snprintf(b + n, sizeof b - (size_t)n, "]\n");
+        if (say(s, keep, 200, "OK", "application/json", n, "Cache-Control: no-store\r\n") == 0)
+            wr_all(s, b, (size_t)n);
+        return;
+    }
+    for (i = 0; i < soft_count(); i++)
+        if (!strcmp(soft_name(i), name)) {
+            size_t len;
+            const uint8_t *d = soft_data(i, &len);
+            if (say(s, keep, 200, "OK", "application/octet-stream", (long)len,
+                    "Cache-Control: no-store\r\n") == 0)
+                wr_all(s, d, len);
+            return;
+        }
+    fail(s, keep, 404, "Not Found", "no such program");
+}
+
+/* rev5: вызовы /api/rev5... (hdd_esp.c). Без rev5 — нет таких. */
+__attribute__((weak)) int rev5_api(const char *method, const char *path, const char *query,
+                                   char *out, int outlen)
+{
+    (void)method; (void)path; (void)query; (void)out; (void)outlen;
+    return 0;
+}
+
 /* Разбор ?a=1&b=2: значение по имени или заданное по умолчанию. */
 static unsigned long qval(const char *query, const char *name, unsigned long dflt)
 {
@@ -732,7 +926,7 @@ static unsigned long qval(const char *query, const char *name, unsigned long dfl
     return dflt;
 }
 
-/* Слово из ?k=vvod: копия до '&' или конца, не длиннее max-1. 0 -- нет такого. */
+/* Слово из ?k=vvod: копия до '&' или конца, не длиннее max-1. 0 — нет такого. */
 static int qword(const char *query, const char *name, char *out, size_t max)
 {
     size_t n = strlen(name), k = 0;
@@ -751,14 +945,429 @@ static int qword(const char *query, const char *name, char *out, size_t max)
     return 0;
 }
 
+/* Путь из запроса: qword и раскодировка %XX (как rev4 d455a33). Запись в
+ * запросе (с %XX) длиннее max - 1 — пути нет: обрезанный путь назвал бы
+ * чужой файл (put писал бы не туда). */
+static int qpath(const char *query, const char *name, char *out, size_t max)
+{
+    char *r, *w;
+    const char *v = query;
+    size_t nl = strlen(name);
+
+    if (qword(query, name, out, max) <= 0) return 0;
+    while (v && strncmp(v, name, nl) | (v[nl] != '=')) if ((v = strchr(v, '&'))) v++;
+    if (v && strcspn(v + nl + 1, "&") >= max) return 0;   /* та же запись, что нашла qword */
+    for (r = w = out; *r; r++) {
+        if (r[0] == '%' && isxdigit((unsigned char)r[1]) && isxdigit((unsigned char)r[2])) {
+            char h[3] = { r[1], r[2], 0 };
+            *w++ = (char)strtol(h, 0, 16);
+            r += 2;
+        } else
+            *w++ = *r;
+    }
+    *w = '\0';
+    return 1;
+}
+
+/* ------------------------------------------- файлы карты и винт-папка
+ * Тот же API, что у rev4 (fw/http.c ветки rev4): морды правят набор дискет
+ * винта файлами — без WebDAV и его входа. Пути — от корня карты.
+ *   GET  /api/sd/ls?path=/fdd           каталог (JSON items name/dir/size)
+ *   GET  /api/sd/get?path=&off=&len=    кусок файла, до 256 КБ
+ *   POST /api/sd/put?path=&off=[&overwrite=1][&pad=N]  часть файла по порядку
+ *   GET  /api/sd/mv?from=&to=           переименовать
+ *   POST /api/sd/rm?path=               удалить файл
+ *   POST /api/sd/mkdir?path=, /api/sd/rmdir?path=   завести папку, убрать пустую
+ * Путь — до SD_PATH - 1 байт (199), с %XX. ls отдаёт предел в «max».
+ *   GET  /api/hdd/list, POST /api/hdd/rescan    дискеты винта-папки по номерам
+ * В /fdd всё — под замком винта с забытыми файлами дискет (fold_change);
+ * образ дискеты пересобирает список винта (norescan=1 — морда пересоберёт
+ * сама после пачки правок). */
+
+/* Имя в строку JSON: байты выше 7Fh и спецзнаки — \u00XX; морда шлёт их
+ * обратно тем же байтом (%XX), и файл находится при любой кодировке FatFs. */
+static void json_name(char *out, size_t max, const char *name)
+{
+    size_t k = 0;
+    const unsigned char *p = (const unsigned char *)name;
+    for (; *p && k + 7 < max; p++) {
+        if (*p < 0x20 || *p >= 0x80 || *p == '"' || *p == '\\')
+            k += (size_t)snprintf(out + k, max - k, "\\u%04x", *p);
+        else
+            out[k++] = (char)*p;
+    }
+    out[k] = 0;
+}
+
+/* Ответ JSON потоком в два прохода: длина, потом текст через общий буфер. */
+typedef struct { int fd, pass, first, bad; long total, room; size_t at; } jstream_t;
+static int js_put(jstream_t *l, const char *s, size_t n)
+{
+    if (l->pass == 1) { l->total += (long)n; return 0; }
+    if ((long)n > l->room) return 1;                 /* выросло между проходами */
+    l->room -= (long)n;
+    while (n) {
+        size_t k = SRV_BUF - l->at < n ? SRV_BUF - l->at : n;
+        memcpy(srv_buf + l->at, s, k);
+        l->at += k; s += k; n -= k;
+        if (l->at == SRV_BUF) {
+            if (wr_all(l->fd, srv_buf, l->at) < 0) { l->bad = 1; return -1; }
+            l->at = 0;
+        }
+    }
+    return 0;
+}
+static int js_end(jstream_t *l, int keep)
+{
+    static const char tail[] = "]}\n";
+    while (!l->bad && l->room > (long)sizeof tail - 1) {
+        size_t k = l->room - (long)(sizeof tail - 1) < 8 ? (size_t)(l->room - (long)(sizeof tail - 1)) : 8;
+        js_put(l, "        ", k);
+    }
+    if (!l->bad) js_put(l, tail, sizeof tail - 1);
+    if (!l->bad && l->at && wr_all(l->fd, srv_buf, l->at) < 0) l->bad = 1;
+    return !l->bad && keep ? 0 : -1;
+}
+
+/* ПУТИ КАРТЫ (подпапки music, «/music/Артист/Альбом/файл», как rev4
+ * b10584a): путь из запроса — до SD_PATH - 1 байт, было 95. Буферы —
+ * статикой, а не на стеке: сервер однопоточный, стек главной задачи 8 КБ, а
+ * под запросом бывает FatFs с длинным именем. sd_p* — путь из запроса, sd_f*
+ * — он же с точкой монтирования. */
+#define SD_PATH 200
+#define SD_ROOT 64                      /* точка монтирования: на плате "/sd", на маке — папка стенда */
+static char sd_pa[SD_PATH], sd_pb[SD_PATH], sd_fa[SD_ROOT + SD_PATH], sd_fb[SD_ROOT + SD_PATH];
+
+static int full_path(char *out, size_t max, const char *p)
+{
+    const char *root = card_root();
+    int n;
+    if (!root || p[0] != '/' || strstr(p, "..")) return -1;
+    n = snprintf(out, max, "%s%s", root, p);
+    return n < 0 || (size_t)n >= max ? -1 : 0;   /* обрезанный путь — чужой файл */
+}
+
+static void ls_dir(jstream_t *l, const char *dir)
+{
+    static char f[sizeof sd_fa + 256];  /* папка и имя FatFs (до 255) */
+    char e[320], nm[200];
+    struct dirent *d;
+    struct stat st;
+    DIR *dd = opendir(dir);
+    while (dd && (d = readdir(dd))) {
+        int dir_ = 0;
+        long size = 0;
+        int n;
+        snprintf(f, sizeof f, "%s/%s", dir, d->d_name);
+        if (stat(f, &st) == 0) { dir_ = S_ISDIR(st.st_mode); size = dir_ ? 0 : (long)st.st_size; }
+        json_name(nm, sizeof nm, d->d_name);
+        n = snprintf(e, sizeof e, "%s{\"name\":\"%s\",\"dir\":%s,\"size\":%ld}",
+                     l->first ? "" : ",", nm, dir_ ? "true" : "false", size);
+        if (n < 0 || n >= (int)sizeof e) continue;
+        l->first = 0;
+        if (js_put(l, e, (size_t)n)) break;
+    }
+    if (dd) closedir(dd);
+}
+
+static int __attribute__((noinline)) api_sd_ls(int fd, int keep, const char *query)
+{
+    char *p = sd_pa, *full = sd_fa, head[SD_PATH + 96];
+    jstream_t l;
+    struct stat st;
+    int n;
+    if (qpath(query, "path", p, SD_PATH) <= 0 || strchr(p, '"')) strcpy(p, "/");
+    if (full_path(full, sizeof sd_fa, p) || stat(full, &st) != 0 || !S_ISDIR(st.st_mode)) {
+        n = snprintf(head, sizeof head, "{\"ok\":false,\"path\":\"%s\"}\n", p);
+        if (say(fd, keep, 200, "OK", "application/json", n, 0) == 0) wr_all(fd, head, (size_t)n);
+        return keep ? 0 : -1;
+    }
+    memset(&l, 0, sizeof l);
+    l.fd = fd; l.pass = 1; l.first = 1;
+    ls_dir(&l, full);
+    /* max — предел пути в запросе, mkdir — есть /api/sd/mkdir и rmdir
+     * (как у rev4: морда NC rev4 по ним заводит подпапки music) */
+    n = snprintf(head, sizeof head, "{\"ok\":true,\"path\":\"%s\",\"max\":%d,\"mkdir\":1,\"items\":[", p, SD_PATH - 1);
+    if (say(fd, keep, 200, "OK", "application/json", (long)n + l.total + 3, "Cache-Control: no-store\r\n") != 0) return -1;
+    l.pass = 2; l.first = 1; l.room = (long)n + l.total + 3;
+    js_put(&l, head, (size_t)n);
+    ls_dir(&l, full);
+    return js_end(&l, keep);
+}
+
+static int hl_item(void *ctx, int n, const char *name)
+{
+    jstream_t *l = ctx;
+    char e[220];
+    size_t k;
+    (void)n;
+    json_name(e + 2, sizeof e - 4, name);
+    e[0] = l->first ? ' ' : ',';
+    e[1] = '"';
+    k = strlen(e);
+    e[k++] = '"';
+    l->first = 0;
+    return js_put(l, e, k);
+}
+
+static int __attribute__((noinline)) api_hdd_list(int fd, int keep, int rescan)
+{
+    char head[96];
+    jstream_t l;
+    int n, disks;
+    if (!fold_active() || (rescan && fold_rescan() < 0)) {
+        fail(fd, keep, 503, "Service Unavailable", "no folder hard disk");
+        return keep ? 0 : -1;
+    }
+    memset(&l, 0, sizeof l);
+    l.fd = fd; l.pass = 1; l.first = 1;
+    disks = fold_names(hl_item, &l);
+    n = snprintf(head, sizeof head, "{\"ok\":true,\"dir\":\"/fdd\",\"count\":%d,\"disks\":[", disks);
+    if (say(fd, keep, 200, "OK", "application/json", (long)n + l.total + 3, "Cache-Control: no-store\r\n") != 0) return -1;
+    l.pass = 2; l.first = 1; l.room = (long)n + l.total + 3;
+    js_put(&l, head, (size_t)n);
+    fold_names(hl_item, &l);
+    return js_end(&l, keep);
+}
+
+#define SD_GET_MAX (256L * 1024)
+static int __attribute__((noinline)) api_sd_get(int fd, int keep, const char *query)
+{
+    char *p = sd_pa, *full = sd_fa;
+    struct stat st;
+    long off = (long)qval(query, "off", 0), len = (long)qval(query, "len", (unsigned long)SD_GET_MAX);
+    FILE *f;
+    if (qpath(query, "path", p, SD_PATH) <= 0 || full_path(full, sizeof sd_fa, p)) {
+        fail(fd, keep, 400, "Bad Request", "need path=/... and an SD card");
+        return keep ? 0 : -1;
+    }
+    if (stat(full, &st) != 0 || S_ISDIR(st.st_mode) || !(f = fopen(full, "rb"))) {
+        fail(fd, keep, 404, "Not Found", "no such file");
+        return keep ? 0 : -1;
+    }
+    if (off > (long)st.st_size) off = (long)st.st_size;
+    if (len > SD_GET_MAX) len = SD_GET_MAX;
+    if (len > (long)st.st_size - off) len = (long)st.st_size - off;
+    if (fseek(f, off, SEEK_SET) != 0 || say(fd, keep, 200, "OK", "application/octet-stream", len, 0) != 0) {
+        fclose(f);
+        return -1;
+    }
+    while (len > 0) {
+        size_t k = len > SRV_BUF ? SRV_BUF : (size_t)len, got = fread(srv_buf, 1, k, f);
+        if (got < k) memset(srv_buf + got, 0xE5, k - got);
+        if (wr_all(fd, srv_buf, k) < 0) { fclose(f); return -1; }
+        len -= (long)k;
+    }
+    fclose(f);
+    return keep ? 0 : -1;
+}
+
+/* Замер карты изнутри (rev5): GET /api/sd/bench?mb=N&blk=B&ext=0|1[&sync=1].
+ * Пишет и читает /bench.bin блоками B байт из внутреннего (ext=0) или PSRAM
+ * (ext=1) буфера, без сети и без FatFs-окна морды. Нужен, чтобы отделить
+ * скорость карты и драйвера SDMMC от Wi-Fi (16.12.2026: через сеть 7 КБ/с). */
+#ifdef ESP_PLATFORM
+#include "esp_timer.h"
+#include <fcntl.h>
+static int __attribute__((noinline)) api_sd_bench(int fd, int keep, const char *query)
+{
+    long mb = (long)qval(query, "mb", 1), blk = (long)qval(query, "blk", 4096);
+    int ext = (int)qval(query, "ext", 0), sync = (int)qval(query, "sync", 0);
+    char *full = sd_fa, b[300];
+    uint8_t *buf;
+    int f, n;
+    long total, done = 0, wmax = 0, rmax = 0, i;
+    int64_t t0, t1, w_us, r_us;
+    if (mb < 1) mb = 1;
+    if (mb > 4) mb = 4;
+    if (blk < 512) blk = 512;
+    if (blk > 65536) blk = 65536;
+    blk &= ~511L;
+    total = mb << 20;
+    if (full_path(full, sizeof sd_fa, "/bench.bin")) {
+        fail(fd, keep, 400, "Bad Request", "no SD card");
+        return keep ? 0 : -1;
+    }
+    buf = heap_caps_malloc((size_t)blk, ext ? (MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)
+                                            : (MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT));
+    if (!buf) {
+        fail(fd, keep, 503, "Service Unavailable", "no memory for buffer");
+        return keep ? 0 : -1;
+    }
+    for (i = 0; i < blk; i++) buf[i] = (uint8_t)(i * 131 + 7);
+    f = open(full, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (f < 0) { free(buf); fail(fd, keep, 500, "Internal Server Error", "cannot open"); return keep ? 0 : -1; }
+    t0 = esp_timer_get_time();
+    while (done < total) {
+        int64_t a = esp_timer_get_time();
+        if (write(f, buf, (size_t)blk) != blk) break;
+        a = esp_timer_get_time() - a;
+        if (a > wmax) wmax = (long)a;
+        done += blk;
+        if (sync) fsync(f);
+    }
+    close(f);
+    t1 = esp_timer_get_time();
+    w_us = t1 - t0;
+    f = open(full, O_RDONLY);
+    done = 0;
+    t0 = esp_timer_get_time();
+    while (f >= 0 && done < total) {
+        int64_t a = esp_timer_get_time();
+        if (read(f, buf, (size_t)blk) != blk) break;
+        a = esp_timer_get_time() - a;
+        if (a > rmax) rmax = (long)a;
+        done += blk;
+    }
+    if (f >= 0) close(f);
+    r_us = esp_timer_get_time() - t0;
+    unlink(full);
+    free(buf);
+    n = snprintf(b, sizeof b,
+                 "{\"mb\":%ld,\"blk\":%ld,\"ext\":%d,\"write_kbs\":%ld,\"write_max_ms\":%ld,"
+                 "\"read_kbs\":%ld,\"read_max_ms\":%ld,\"read_bytes\":%ld}\n",
+                 mb, blk, ext, w_us ? (long)((total * 1000000LL / 1024) / w_us) : 0, wmax / 1000,
+                 r_us ? (long)((done * 1000000LL / 1024) / r_us) : 0, rmax / 1000, done);
+    if (say(fd, keep, 200, "OK", "application/json", n, 0) == 0) wr_all(fd, b, (size_t)n);
+    return keep ? 0 : -1;
+}
+#endif
+
+/* Образ дискеты в /fdd (не в подпапке): после правки нужен новый список */
+static int fdd_image_path(const char *p)
+{
+    size_t l = strlen(p);
+    return !strncmp(p, "/fdd/", 5) && !strchr(p + 5, '/') && p[5] != '.' &&
+           l > 9 && !strcasecmp(p + l - 4, ".fdd");
+}
+
+typedef struct { const char *a, *b; sdput_req_t *put; long end; int fresh, flush; } fs_op_t;
+static int op_rename(void *c) { fs_op_t *o = c; return rename(o->a, o->b); }
+static int op_unlink(void *c) { fs_op_t *o = c; return unlink(o->a); }
+/* Кусок заливки (sd_put.c): файл остаётся открытым до последнего куска. flush
+ * — закрыть сразу: за куском винт пересоберёт список дискет (fold_change), и
+ * в записи каталога должен стоять настоящий размер. */
+static int op_put(void *c)
+{
+    fs_op_t *o = c;
+    o->end = sdput_part(o->put, now_s(), &o->fresh);
+    if (o->flush && sdput_close() != 0 && o->end >= 0) o->end = SDPUT_WRITE;
+    return o->end < 0 ? -1 : 0;
+}
+
+/* Запись файла на карту частями: off == нынешний размер, off=0 создаёт
+ * (существующий — только с overwrite=1). Между кусками файл открыт
+ * (sd_put.c, rev4 1f7a7da): следующий кусок того же пути — просто write, FAT и
+ * каталог пишутся один раз при закрытии. last=1 закрывает на последнем куске,
+ * без него — через SDPUT_IDLE_S секунд (http_tick). Перед прочими запросами
+ * к карте, винту, WebDAV, OTA файл закрывается (put_conflict). */
+static void __attribute__((noinline)) api_sd_put(int fd, int keep, const char *query, const uint8_t *body, long len)
+{
+    char *p = sd_pa, *full = sd_fa, o_[24], b[96];
+    struct stat st;
+    sdput_req_t r;
+    fs_op_t o;
+    int n, rescan = 0;
+    memset(&o, 0, sizeof o);
+    memset(&r, 0, sizeof r);
+    if (qpath(query, "path", p, SD_PATH) <= 0 || qword(query, "off", o_, sizeof o_) <= 0 ||
+        full_path(full, sizeof sd_fa, p)) {
+        fail(fd, keep, 400, "Bad Request", "need path=/..., off=N and an SD card");
+        return;
+    }
+    r.path = full; r.body = body; r.len = len;
+    r.off = strtol(o_, 0, 10);
+    r.pad = (long)qval(query, "pad", 0);
+    if (r.pad > 4L * 1024 * 1024) r.pad = 4L * 1024 * 1024;
+    r.overwrite = strstr(query, "overwrite=1") != 0;
+    r.last = strstr(query, "last=1") != 0;
+    r.tmp = srv_buf; r.tmp_len = SRV_BUF;
+    o.a = full; o.put = &r;
+    /* новый образ дискеты в /fdd: винт пересобирает список сразу (norescan=1
+     * — морда пересоберёт сама после пачки правок) */
+    if (r.off == 0 && fdd_image_path(p) && !strstr(query, "norescan=1") && stat(full, &st) != 0) rescan = 1;
+    o.flush = rescan;
+    if (!strncmp(p, "/fdd/", 5)) fold_change(op_put, &o, 0, 0, rescan);
+    else op_put(&o);
+    if (o.end == SDPUT_EXISTS) { fail(fd, keep, 409, "Conflict", "file exists, add overwrite=1"); return; }
+    if (o.end == SDPUT_ORDER) { fail(fd, keep, 409, "Conflict", "parts must come in order"); return; }
+    if (o.end == SDPUT_OPEN) { fail(fd, keep, 500, "Internal Server Error", "cannot open"); return; }
+    if (o.end < 0) { fail(fd, keep, 500, "Internal Server Error", "write failed"); return; }
+    n = snprintf(b, sizeof b, "{\"ok\":true,\"size\":%ld}\n", o.end);
+    if (say(fd, keep, 200, "OK", "application/json", n, 0) == 0) wr_all(fd, b, (size_t)n);
+}
+
+/* Запросы, перед которыми открытый заливкой файл закрывается: всё прочее на
+ * карте (каталог, чтение, mv, rm — им нужен настоящий размер в записи
+ * каталога, а rm и mv открытый файл испортили бы), винт-папка (читает /fdd),
+ * квазидиски и живая дискета (/api/rev5 пишет образы на карту), ПЛИС,
+ * обновление и перезагрузка (хвост данных и запись каталога пропали бы).
+ * WebDAV и OTA закрывают его в http_request. Опрос /api/info морды раз в 5 с
+ * файл не закрывает. */
+static int put_conflict(const char *path)
+{
+    static const char *const pre[] = {
+        "/api/sd/", "/api/hdd/", "/api/rev5", "/api/fpga", "/api/jtag",
+        "/api/update", "/api/reboot", "/api/wifi/forget", "/api/forget", "/api/flush",
+    };
+    size_t i;
+    if (!strcmp(path, "/api/sd/put")) return 0;
+    for (i = 0; i < sizeof pre / sizeof pre[0]; i++)
+        if (!strncmp(path, pre[i], strlen(pre[i]))) return 1;
+    return 0;
+}
+
+/* Папка на карте (подпапки music, rev4 b450ddf): POST /api/sd/mkdir?path=
+ * /music/A — завести одну (родитель должен быть; уже есть — тоже успех),
+ * /api/sd/rmdir — убрать пустую. В /fdd — нельзя: там винт, у дискет
+ * подпапок нет. */
+static void __attribute__((noinline)) api_sd_dir(int fd, int keep, const char *query, int mk)
+{
+    struct stat st;
+    int r = -1;
+    if (qpath(query, "path", sd_pa, SD_PATH) > 0 && sd_pa[1] && strncmp(sd_pa, "/fdd", 4)
+        && !full_path(sd_fa, sizeof sd_fa, sd_pa)) {
+        if (mk) r = mkdir(sd_fa, 0777) == 0 || (stat(sd_fa, &st) == 0 && S_ISDIR(st.st_mode)) ? 0 : -1;
+        else r = rmdir(sd_fa);
+    }
+    {
+        const char *t = r ? (mk ? "mkdir failed\n" : "rmdir failed\n") : "ok\n";
+        say(fd, keep, r ? 500 : 200, r ? "Error" : "OK", "text/plain", (long)strlen(t), 0);
+        wr_all(fd, t, strlen(t));
+    }
+}
+
+static void __attribute__((noinline)) api_sd_mvrm(int fd, int keep, const char *query, int mv)
+{
+    char *a = sd_pa, *b = sd_pb, *fa = sd_fa, *fb = sd_fb;
+    fs_op_t o;
+    int r = -1;
+    memset(&o, 0, sizeof o);
+    o.a = fa; o.b = fb;
+    if (qpath(query, mv ? "from" : "path", a, SD_PATH) > 0 && !full_path(fa, sizeof sd_fa, a) &&
+        (!mv || (qpath(query, "to", b, SD_PATH) > 0 && !full_path(fb, sizeof sd_fb, b)))) {
+        int in_fdd = !strncmp(a, "/fdd/", 5) || (mv && !strncmp(b, "/fdd/", 5));
+        int rs = (fdd_image_path(a) || (mv && fdd_image_path(b))) && !strstr(query, "norescan=1");
+        if (in_fdd) r = fold_change(mv ? op_rename : op_unlink, &o, a, mv ? b : 0, rs);
+        else r = mv ? rename(fa, fb) : unlink(fa);
+    }
+    {
+        const char *t = r ? (mv ? "rename failed\n" : "remove failed\n") : (mv ? "renamed\n" : "removed\n");
+        say(fd, keep, r ? 500 : 200, r ? "Error" : "OK", "text/plain", (long)strlen(t), 0);
+        wr_all(fd, t, strlen(t));
+    }
+}
+
 /* Узлы ПЛИС помимо привода, board.h. Настройки меняются по одной: что не
  * названо в запросе, остаётся прежним. */
 static void api_board(int s, int keep)
 {
-    char b[1400];
-    int n = board_json(b, sizeof b);
-    if (n < 0) return;
-    if (n >= (int)sizeof b) n = (int)sizeof b - 1;
+    /* в общем буфере сервера: 1400 байт на стеке главной задачи давали на
+     * rev4 по оценке -fcallgraph-info до 7,3 КБ из 8 (17.11.2026, e688cb5) */
+    char *b = (char *)srv_buf;
+    int n = board_json(b, SRV_BUF);
+    if (n < 0) { fail(s, keep, 500, "Internal Server Error", "board state"); return; }
+    if (n >= SRV_BUF) n = SRV_BUF - 1;
     if (say(s, keep, 200, "OK", "application/json", n, "Cache-Control: no-store\r\n") == 0)
         wr_all(s, b, (size_t)n);
 }
@@ -778,9 +1387,22 @@ static void api_board_settings(int s, int keep, const char *query)
     if ((v = qval(query, "boot",    NONE)) != NONE) st.boot     = (uint8_t)(v > 255 ? 255 : v);
     if ((v = qval(query, "fdd_cable", NONE)) != NONE) st.fdd_cable = (uint8_t)(v > 255 ? 255 : v);
     if ((v = qval(query, "autostart", NONE)) != NONE) st.autostart = (uint8_t)(v > 255 ? 255 : v);
+    /* копировщик 3Eh: 1 — включён, как vi53 */
+    if ((v = qval(query, "copier",  NONE)) != NONE) st.cpy_off  = v == 0 ? 1 : v == 1 ? 0 : 255;
+    /* мышь для левши: 1 — левая и правая кнопки переставлены */
+    if ((v = qval(query, "mouse_left", NONE)) != NONE) st.mouse_left = (uint8_t)(v > 255 ? 255 : v);
+    {
+        /* громкости: v0..v7 (hdl/mixer.v) */
+        char k[3] = "v0";
+        int i;
+        for (i = 0; i < 8; i++) {
+            k[1] = (char)('0' + i);
+            if ((v = qval(query, k, NONE)) != NONE) st.vol[i] = (uint8_t)(v > 255 ? 255 : v);
+        }
+    }
     if (board_set(&st) != 0) {
         fail(s, keep, 400, "Bad Request",
-             "dev_off 0..63, fdc_rdy 0..2, fdc_pc 0..31, vga60, vi53, fdd_cable and autostart 0 or 1, boot 0..2");
+             "dev_off 0..127, fdc_rdy 0..2, fdc_pc 0..31, vga60 0..2, fdd_cable 0..3, vi53, autostart, copier and mouse_left 0 or 1, boot 0..2, v0..v7 0..15");
         return;
     }
     api_board(s, keep);
@@ -788,33 +1410,171 @@ static void api_board_settings(int s, int keep, const char *query)
 
 /* Снимок экрана машины: 256 строк по 128 байт, раскладка в board.h, и за ними
  * 17 байт, если битстрим их отдаёт: палитра (BBGGGRRR, ячейки 0..15) и порт B
- * (разряд 4 -- режим 512 точек). Без них -- ровно 32768 байт, и цвета морда
+ * (разряд 4 — режим 512 точек). Без них — ровно 32768 байт, и цвета морда
  * берёт условные. */
-/* Журнал записей в порты палитры (fpga/hdl/vid_rec.v): 2048 байт как есть, разбор
- * -- tools/combo.py palog. */
+/* Журнал записей в порты палитры (hdl/vid_rec.v): 2048 байт как есть, разбор
+ * - tools/combo.py palog. */
 static void api_palog(int s, int keep)
 {
-    uint8_t *buf = malloc(PAL_LOG_BYTES);
+    uint8_t *buf = srv_buf;
 
-    if (!buf) { fail(s, keep, 503, "Service Unavailable", "out of memory"); return; }
     if (board_pal_log(buf) != 0)
         fail(s, keep, 501, "Not Implemented", "no palette readout in this bitstream");
     else if (say(s, keep, 200, "OK", "application/octet-stream",
                  (long)PAL_LOG_BYTES, "Cache-Control: no-store\r\n") == 0)
         wr_all(s, buf, PAL_LOG_BYTES);
-    free(buf);
 }
 
-static void api_screen(int s, int keep)
+/* Звук для зеркала экрана: готовые кадры машины начиная с from (0..63), не
+ * больше SND_MAX. Ответ: {кадр, который идёт сейчас; число кадров n}, потом n
+ * раз {номер кадра; 312 x (левый, правый)} (fw/board.h, www/vscreen.mjs).
+ * from давний или не задан — с SND_LEAD кадров назад. */
+#define SND_MAX  16
+#define SND_LEAD 4
+static void api_audio(int s, int keep, const char *query)
+{
+    uint8_t b[SCR_BORDER_LINES + 1];
+    uint8_t *out;
+    int now, from, k, n = 0;
+    size_t len = 2;
+
+    if (board_border(b) != 0) { fail(s, keep, 501, "Not Implemented", "no sound tap in this bitstream"); return; }
+    now  = b[SCR_BORDER_LINES] & (SCR_FRAMES - 1);
+    from = (int)qval(query, "from", 0xFFu);
+    if (from >= SCR_FRAMES || ((now - from) & (SCR_FRAMES - 1)) > SCR_FRAMES / 2)
+        from = (now - SND_LEAD) & (SCR_FRAMES - 1);
+    out = big_alloc(2 + SND_MAX * (1 + SND_FRAME_BYTES));
+    if (!out) { fail(s, keep, 503, "Service Unavailable", "out of memory"); return; }
+    for (k = from; k != now && n < SND_MAX; k = (k + 1) & (SCR_FRAMES - 1), n++) {
+        out[len] = (uint8_t)k;
+        if (board_snd_frame(k, out + len + 1) != 0) break;
+        len += 1 + SND_FRAME_BYTES;
+    }
+    out[0] = (uint8_t)now; out[1] = (uint8_t)n;
+    if (say(s, keep, 200, "OK", "application/octet-stream", (long)len, "Cache-Control: no-store\r\n") == 0)
+        wr_all(s, out, len);
+    free(out);
+}
+
+/* ТЕКСТОВЫЙ ЭКРАН (doc/TEXT.md) — только тем, кто спросил ?text=1: старая
+ * морда и combo.py ждут снимок кадра и получают его, как раньше. Ответ: 8 байт
+ * блока 6 (режим, адрес экрана, верхняя строка, курсор, рамка, A5h), 4000 байт
+ * экрана в порядке буфера и метки кадра машины в начале и в конце, как у
+ * снимка. Длина — 4010, у снимка — не меньше 32768: так морда их и
+ * различает. Режим выключен — снимок кадра, как без text=1. 1 — ответ
+ * отправлен, 0 — текста нет, -1 — нет памяти (ответ тоже отправлен). */
+static int api_screen_text(int s, int keep)
+{
+    uint8_t *t, b0[SCR_BORDER_LINES + 1];
+    size_t n = TXT_HDR + TXT_BYTES;
+    int rc, fc0;
+
+    if (!board_text_present()) return 0;
+    t = big_alloc(TXT_HDR + TXT_BYTES + 2);
+    if (!t) { fail(s, keep, 503, "Service Unavailable", "out of memory"); return -1; }
+    fc0 = board_border(b0) == 0 ? b0[SCR_BORDER_LINES] : -1;
+    rc = board_text(t);
+    if (rc != 1) { free(t); return 0; }
+    if (fc0 >= 0 && board_border(b0) == 0) {
+        t[n]     = (uint8_t)fc0;
+        t[n + 1] = b0[SCR_BORDER_LINES];
+        n += 2;
+    }
+    if (say(s, keep, 200, "OK", "application/octet-stream", (long)n, "Cache-Control: no-store\r\n") == 0)
+        wr_all(s, t, n);
+    free(t);
+    return 1;
+}
+
+/* Шрифт текстового режима — тот же, что ESP льёт в статику: морда рисует
+ * текстовый экран им. */
+static void api_font(int s, int keep)
+{
+    if (say(s, keep, 200, "OK", "application/octet-stream", FONT866_BYTES,
+            "Cache-Control: no-cache\r\n") == 0)
+        wr_all(s, font866, FONT866_BYTES);
+}
+
+/* ?delta=N (doc/NEXT.md 16.3): плата со снимком в PSRAM отдаёт карту и
+ * строки памяти, изменённые после своего кадра N (0 — все показанные), в
+ * формате board_screen_delta (board.h); хвост — палитра, бордюр и метки
+ * кадра, как у снимка. Без снимка в PSRAM — обычный снимок: морда различает
+ * их по подписи VDL1. */
+static uint32_t now_ms_(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint32_t)(ts.tv_sec * 1000u + ts.tv_nsec / 1000000u);
+}
+static uint32_t now_us_(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint32_t)(ts.tv_sec * 1000000u + ts.tv_nsec / 1000u);
+}
+uint32_t http_stream_dbg[8], http_stream_dbg_max, http_stream_hist[6];
+
+/* Отправка кадра потока: на ESP — отдельная задача (stream_send_esp.c), здесь — запасной синхронный вариант. */
+__attribute__((weak)) int http_stream_busy(void) { return 0; }
+__attribute__((weak)) int http_stream_failed(void) { return 0; }
+__attribute__((weak)) int http_stream_post(int fd, const uint8_t *data, size_t n) { return wr_all(fd, data, n); }
+__attribute__((weak)) void http_stream_reset(void) {}
+__attribute__((weak)) void http_stream_quiesce(void) {}       /* среднее за кадр, мкс: 0 граница до, 1 дельта, 2 палитра, 3 граница после, 4 отправка, 5 кадров всего, 6 пустых витков */
+
+/* Кадр (снимок или дельта) вместе с хвостом: палитра, бордюр по строкам, номера кадров. frame — не меньше
+ * SCR_DELTA_MAX + хвост. flags — как у board_screen_delta2; delta — просят дельту. Возвращает rc платы. */
+static int screen_payload(uint8_t *frame, int delta, uint32_t since, int flags, size_t *np)
+{
+    uint8_t b0[SCR_BORDER_LINES + 1];
+    size_t n = (size_t)SCR_ROWS * SCR_ROW_BYTES;
+    int rc, fc0;
+
+    /* Номер кадра машины в начале и в конце снимка: по нему браузер ставит
+       кадр экрана рядом со звуком того же кадра (www/vscreen.mjs). */
+    uint32_t u0 = now_us_(), u1, u2, u3;
+    /* Поток (flags & 2): бордюр читается один раз, после снимка, а не до и после. Каждое чтение статики через ПЛИС
+     * стоит ~1,5 мс на общей шине SPI, а на кадр в 20 мс их и так набиралось на 5 мс (16.12.2026). Номер кадра берётся
+     * из этого одного чтения; оборванный бордюр на одном кадре не виден. */
+    fc0 = (flags & 2) ? 0 : board_border(b0) == 0 ? b0[SCR_BORDER_LINES] : -1;
+    u1 = now_us_();
+    rc = delta ? board_screen_delta2(frame, since, &n, flags) : board_screen(frame);
+    u2 = now_us_();
+    if ((flags & 2) && rc == 0) {          /* суммы за всё время: среднее = сумма / http_stream_dbg[7] */
+        http_stream_dbg[0] += u1 - u0; http_stream_dbg[1] += u2 - u1; http_stream_dbg[7]++;
+        if (u2 - u1 > http_stream_dbg_max) http_stream_dbg_max = u2 - u1;
+        { uint32_t d = u2 - u1; http_stream_hist[d < 3000 ? 0 : d < 6000 ? 1 : d < 10000 ? 2 : d < 20000 ? 3 : d < 40000 ? 4 : 5]++; }
+    }
+    if (rc == 0 && board_palette(frame + n) == 0) {
+        n += SCR_PAL_BYTES;
+        u3 = now_us_();
+        if (flags & 2) http_stream_dbg[2] += u3 - u2;
+        /* за палитрой — бордюр по строкам и номера кадров, если плата их ведёт */
+        if (fc0 >= 0 && board_border(b0) == 0) {
+            if (flags & 2) http_stream_dbg[3] += now_us_() - u3;
+            memcpy(frame + n, b0, SCR_BORDER_LINES);
+            if (flags & 2) fc0 = b0[SCR_BORDER_LINES];
+            frame[n + SCR_BORDER_LINES]     = (uint8_t)fc0;
+            frame[n + SCR_BORDER_LINES + 1] = b0[SCR_BORDER_LINES];
+            n += SCR_BORDER_LINES + 2;
+        }
+    }
+    *np = n;
+    return rc;
+}
+
+static void api_screen(int s, int keep, const char *query)
 {
     const size_t fsz = (size_t)SCR_ROWS * SCR_ROW_BYTES;
-    uint8_t *frame = malloc(fsz + SCR_PAL_BYTES);
+    unsigned long since = qval(query, "delta", 0xFFFFFFFFul);
+    int delta = since != 0xFFFFFFFFul && board_snap_present();
+    uint8_t *frame;
     size_t n = fsz;
     int rc;
 
+    if (qval(query, "text", 0) && api_screen_text(s, keep)) return;
+    frame = big_alloc((delta ? SCR_DELTA_MAX : fsz) + SCR_PAL_BYTES + SCR_BORDER_LINES + 2);
     if (!frame) { fail(s, keep, 503, "Service Unavailable", "out of memory"); return; }
-    rc = board_screen(frame);
-    if (rc == 0 && board_palette(frame + fsz) == 0) n += SCR_PAL_BYTES;
+    rc = screen_payload(frame, delta, (uint32_t)since, qval(query, "v2", 0) != 0 ? 1 : 0, &n);
     if (rc == -1)
         fail(s, keep, 501, "Not Implemented", "no frame generator in this bitstream");
     else if (rc != 0)
@@ -825,7 +1585,71 @@ static void api_screen(int s, int keep)
     free(frame);
 }
 
-/* Прошивка ПЛИС по SSPI, fpga.h: образ частями, потом одна команда. */
+/* ПОТОК КАДРОВ: GET /api/screen/stream. Один зритель. Ответ без длины, Connection: close; дальше плата сама шлёт
+ * кадр, как только он есть (serve.c зовёт http_stream_tick на каждом витке, 2 мс): 4 байта длины (младший первым)
+ * и тот же ответ, что у /api/screen?delta=N&v2=1 (первый — целый кадр, дальше "VDL2" с хвостом). Нет круга запрос-ответ,
+ * поэтому частота ограничена радио, а не задержкой. Кадр, который не успели отправить, пропускается: дельта берётся
+ * от последнего ОТПРАВЛЕННОГО. */
+static struct { int fd; uint32_t since; uint8_t *buf; size_t cap; } strm = { -1, 0, 0, 0 };
+
+static int api_screen_stream(int s)
+{
+    static const char h[] = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n"
+                            "Cache-Control: no-store\r\nConnection: close\r\n\r\n";
+    if (!board_snap_present()) { fail(s, 0, 501, "Not Implemented", "no frame snapshot in this bitstream"); return -1; }
+    if (!strm.buf) {
+        strm.cap = 4 + SCR_DELTA_MAX + SCR_PAL_BYTES + SCR_BORDER_LINES + 2;
+        strm.buf = big_alloc(strm.cap);
+        if (!strm.buf) { fail(s, 0, 503, "Service Unavailable", "out of memory"); return -1; }
+    }
+    resp_t0 = now_s();
+    if (wr_all(s, h, sizeof h - 1) != 0) return -1;
+    http_stream_reset();
+    strm.fd = s;
+    strm.since = 0;
+    return 2;
+}
+
+int http_stream_fd(void) { return strm.fd; }
+
+/* Один шаг потока. 0 — всё в порядке, <0 — закрыть соединение. */
+int http_stream_tick(int fd)
+{
+    size_t n = 0;
+    int rc;
+    uint8_t *f;
+
+    if (fd != strm.fd || !strm.buf) return -1;
+    if (http_stream_failed()) { strm.fd = -1; return -1; }
+    if (http_stream_busy()) return 0;        /* прошлый кадр ещё уходит: пропуск, since тот же */
+    static uint32_t acc_build, acc_send, acc_n, acc_bytes, acc_t0;
+    uint32_t t0 = now_ms_();
+    f = strm.buf + 4;
+    rc = screen_payload(f, 1, strm.since, 1 | 2, &n);
+    if (rc == -3) { http_stream_dbg[6]++; return 0; }                 /* нового кадра нет */
+    if (rc == -1) return -1;
+    if (rc != 0) { strm.since = 0; return 0; }   /* снимок не вышел: начать с целого кадра */
+    strm.buf[0] = (uint8_t)n; strm.buf[1] = (uint8_t)(n >> 8); strm.buf[2] = (uint8_t)(n >> 16); strm.buf[3] = (uint8_t)(n >> 24);
+    resp_t0 = now_s();
+    acc_build += now_ms_() - t0;
+    t0 = now_ms_();
+    if (http_stream_post(fd, strm.buf, n + 4) != 0) { strm.fd = -1; return -1; }
+    http_stream_dbg[4] += (now_ms_() - t0) * 1000; http_stream_dbg[5]++;
+    acc_send += now_ms_() - t0; acc_bytes += (uint32_t)n + 4;
+    if (!acc_t0) acc_t0 = now_ms_();
+    if (++acc_n == 200) {
+        uint32_t dt = now_ms_() - acc_t0;
+        fprintf(stderr, "stream: 200 frames in %u ms (%u fps): build %u ms, send %u ms avg, %u B avg\n", (unsigned)dt,
+                 (unsigned)(200000u / (dt ? dt : 1)), (unsigned)(acc_build / 200), (unsigned)(acc_send / 200), (unsigned)(acc_bytes / 200));
+        acc_n = acc_build = acc_send = acc_bytes = acc_t0 = 0;
+    }
+    strm.since = (uint32_t)f[8] | (uint32_t)f[9] << 8 | (uint32_t)f[10] << 16 | (uint32_t)f[11] << 24;
+    return 0;
+}
+
+void http_stream_closed(int fd) { if (fd == strm.fd) { http_stream_quiesce(); strm.fd = -1; } }
+
+/* Прошивка ПЛИС по SSPI (rev4), fpga.h: образ частями, потом одна команда. */
 static void api_fpga_part(int s, int keep, const char *query,
                           const uint8_t *body, long body_len)
 {
@@ -858,7 +1682,7 @@ static void api_fpga_flash(int s, int keep, const char *query)
 
     if (qval(query, "refresh", 1)) flags |= SSPI_REFRESH;
     if (qval(query, "force", 0))   flags |= SSPI_FORCE;
-    /* Без сверки -- запасной выход: если сверка на живом кристалле разойдётся
+    /* Без сверки — запасной выход: если сверка на живом кристалле разойдётся
      * ложно, DONE не выставится, и ПЛИС не загрузится после выключения. */
     if (!qval(query, "verify", 1)) flags |= SSPI_NOVERIFY;
     rc = fpga_flash(flags, &rep, &msg);
@@ -872,8 +1696,8 @@ static void api_fpga_flash(int s, int keep, const char *query)
                  rep.feature[4], rep.feature[5], rep.feature[6], rep.feature[7],
                  rep.feabits[0], rep.feabits[1],
                  (unsigned)rep.erase_ms, (unsigned)rep.prog_ms, (unsigned)rep.verify_ms);
-    /* Коды: образ не тот -- 400, кристалл не тот или строка настроек --
-     * 409 (повтор с force решает человек), нет SSPI -- 501, всё прочее --
+    /* Коды: образ не тот — 400, кристалл не тот или строка настроек —
+     * 409 (повтор с force решает человек), нет SSPI — 501, всё прочее —
      * отказ железа, 502. Тело одно: в нём отчёт. */
     {
         int code = rc == SSPI_OK ? 200 : rc == SSPI_E_IMAGE ? 400
@@ -886,7 +1710,7 @@ static void api_fpga_flash(int s, int keep, const char *query)
     }
 }
 
-/* Клавиши и загрузчик: действие, а не настройка, -- ничего не сохраняется. */
+/* Клавиши и загрузчик: действие, а не настройка, — ничего не сохраняется. */
 static void api_board_act(int s, int keep, const char *query, int loader)
 {
     char k[8];
@@ -914,18 +1738,19 @@ static void api_board_act(int s, int keep, const char *query, int loader)
 
 /* Ответ собирается в памяти ЦЕЛИКОМ, и только потом уходит.
  *
- * При отдаче потоком сразу за заголовком у запоздалой ошибки нет места:
- * `Content-Length` уже объявлен, и сбой на середине остаётся сообщать обрывом
- * соединения. Клиент видит, что ответ не дочитан, но не знает ни причины
- * (сбойный сектор? выход за край? отобрали шину?), ни номера сектора — а
- * значит не может ни показать внятное, ни повторить точечно.
+ * Раньше сектора шли потоком сразу за заголовком. Это дёшево по памяти, но у
+ * такого способа нет места для запоздалой ошибки: `Content-Length` уже
+ * объявлен, и сбой на середине оставалось сообщать обрывом соединения. Клиент
+ * видел, что ответ не дочитан, но не знал ни причины (сбойный сектор? выход за
+ * край? отобрали шину?), ни номера сектора — а значит не мог ни показать
+ * внятное, ни повторить точечно.
  *
- * Поэтому читаем всё, а потом отвечаем: любая беда превращается в честный код
- * с номером сектора в теле. Платим пределом в 64 сектора, то есть 32 Кбайт. */
+ * Теперь читаем всё, а потом отвечаем: любая беда превращается в честный код с
+ * номером сектора в теле. Платим пределом в 64 сектора, то есть 32 Кбайт. */
 static int api_read(int s, int keep, uint32_t lba, uint32_t count)
 {
     size_t len = (size_t)count * ATA_SECTOR;
-    uint8_t *buf = malloc(len);
+    uint8_t *buf = big_alloc(len);
     uint32_t at = lba;
     int rc, sent;
 
@@ -1047,6 +1872,7 @@ static int dispatch(int fd, int keep, const http_cfg_t *cfg,
         serve_file(fd, keep, cfg, path);
         return keep ? 0 : -1;
     }
+    if (put_conflict(path)) sdput_close();
 
     if (!strncmp(path, "/api/update", 11)) {
         api_update(fd, keep, cfg, path, line);
@@ -1074,7 +1900,8 @@ static int dispatch(int fd, int keep, const http_cfg_t *cfg,
     /* Журнал платы. Читается ровно тогда, когда что-то пошло не так, и до сих
      * пор для этого нужен был кабель — при том что плату ставят ради обратного. */
     if (!strcmp(path, "/api/log") && !strcmp(line, "GET")) {
-        api_text(fd, keep, cfg->log, "this build keeps no log");
+        api_text(fd, keep, qval(query, "prev", 0) ? cfg->log_prev : cfg->log,
+                 "this build keeps no log");
         return keep ? 0 : -1;
     }
     if (!strcmp(path, "/api/scan") && !strcmp(line, "GET")) {
@@ -1087,11 +1914,14 @@ static int dispatch(int fd, int keep, const http_cfg_t *cfg,
             fail(fd, keep, 400, "Bad Request", "stride and count are required");
         else if (len < 1 || len > ATA_SECTOR)
             fail(fd, keep, 400, "Bad Request", "len must be 1..512");
-        else if (count * len > HTTP_SCAN_BYTES)
+        /* count отдельно: на ESP unsigned long 32-битный, и count * len
+         * заворачивался — count = 2^23 + 1 при len = 512 проходил проверку
+         * и писал за буфер (как rev4 32a93f2) */
+        else if (count > HTTP_SCAN_BYTES || count * len > HTTP_SCAN_BYTES)
             fail(fd, keep, 400, "Bad Request", "count*len over the limit");
         /* Переполнение проверяем до обращения к диску, а не после. */
         else if (start > 0x0FFFFFFFul || stride > 0x0FFFFFFFul ||
-                 start + (count - 1) * stride > 0x0FFFFFFFul)
+                 start + (unsigned long long)(count - 1) * stride > 0x0FFFFFFFull)
             fail(fd, keep, 416, "Range Not Satisfiable", "scan runs past LBA28");
         else
             api_scan(fd, keep, (uint32_t)start, (uint32_t)stride,
@@ -1166,14 +1996,14 @@ static int dispatch(int fd, int keep, const http_cfg_t *cfg,
      * Отвечаем «начат», дальше клиент смотрит поле drive в /api/info. */
     /* Опознание ПЛИС по JTAG. В кристалле не меняет НИЧЕГО: после сброса TAP
      * в IR по стандарту стоит IDCODE, и мы лишь сдвигаем тридцать два бита.
-     * Годится как первая проверка проводов JTAG — до того, как этим путём
-     * начнут что-то писать. */
+     * Нужна как первая проверка навесных проводов — до того, как этим путём
+     * начнут что-то писать. Разбор — doc/HW.md, раздел про JTAG на ESP. */
     /* Прозвонка проводов JTAG. Отвечает на вопрос, который сам JTAG решить не
      * может: провод не припаян или кристалл не отвечает. Разбор признаков —
      * в jtag.h. */
     /* Поиск замыканий между линиями JTAG: одну вести вниз, остальные слушать.
-     * Вольтметром этого не поймать, если все выходы задать одинаковыми: при
-     * равных уровнях перемычка невидима. */
+     * Прежние замеры вольтметром этого поймать не могли — там все три выхода
+     * задавались одинаковыми, а при равных уровнях перемычка невидима. */
     if (!strcmp(path, "/api/jtag/bridge") && !strcmp(line, "GET")) {
         int m[4][4], i, j;
         if (jtag_bridges(m) != 0) {
@@ -1216,7 +2046,7 @@ static int dispatch(int fd, int keep, const http_cfg_t *cfg,
         return keep ? 0 : -1;
     }
     /* Удержать постоянные уровни на выходах JTAG, чтобы померить их
-     * вольтметром на разъёме. Такт в полмегагерца вольтметром не поймать, а
+     * вольтметром прямо на XS3. Такт в полмегагерца вольтметром не поймать, а
      * постоянный уровень — можно; это последний способ узнать, доходят ли наши
      * уровни до разъёма, когда провода прозвонены, а автомат не двигается. */
     if (!strcmp(path, "/api/jtag/hold") && !strcmp(line, "GET")) {
@@ -1243,13 +2073,14 @@ static int dispatch(int fd, int keep, const http_cfg_t *cfg,
         if (jtag_scan(pin, up, down, &n) != 0) {
             fail(fd, keep, 501, "Not Implemented", "no JTAG on this build");
         } else {
-            char b[512];
-            int k = snprintf(b, sizeof b, "{\"pins\":[");
-            for (i = 0; i < n && k < (int)sizeof b - 40; i++)
-                k += snprintf(b + k, sizeof b - (size_t)k,
+            char *b = (char *)srv_buf;
+            const int bl = 512;
+            int k = snprintf(b, bl, "{\"pins\":[");
+            for (i = 0; i < n && k < bl - 40; i++)
+                k += snprintf(b + k, (size_t)(bl - k),
                               "%s{\"pin\":%d,\"up\":%d,\"down\":%d}",
                               i ? "," : "", pin[i], up[i], down[i]);
-            k += snprintf(b + k, sizeof b - (size_t)k, "]}\n");
+            k += snprintf(b + k, (size_t)(bl - k), "]}\n");
             if (say(fd, keep, 200, "OK", "application/json", k, 0) == 0)
                 wr_all(fd, b, (size_t)k);
         }
@@ -1277,9 +2108,9 @@ static int dispatch(int fd, int keep, const http_cfg_t *cfg,
             fail(fd, keep, 501, "Not Implemented", "no JTAG on this build");
         } else {
             /* Три разных сведения, и каждое отдается отдельно: сам код (он
-               прочитан в любом случае), опознан ли он, и чей он. Исправная
-               плата с другим кристаллом не должна выглядеть как «неизвестный
-               кристалл». */
+               прочитан в любом случае), опознан ли он, и чей он. Раньше
+               «known» означало «это кристалл rev2», и на rev3 морда сказала бы
+               про исправную плату «неизвестный кристалл». */
             const char *dev = jtag_device_name(id);
             char b[160];
             int n = snprintf(b, sizeof b,
@@ -1295,7 +2126,7 @@ static int dispatch(int fd, int keep, const http_cfg_t *cfg,
     }
     /* Открыть JTAG по сети (XVC, xvc.h) на `secs` секунд — только для того
      * адреса, с которого пришла эта подписанная команда. Заливка битстрима
-     * дальше идёт с компьютера openFPGALoader'ом. */
+     * дальше идёт с мака openFPGALoader'ом: `combo.py fpga <файл.jed>`. */
     if (!strcmp(path, "/api/jtag/xvc") && !strcmp(line, "POST")) {
         struct sockaddr_in peer;
         socklen_t plen = sizeof peer;
@@ -1318,9 +2149,9 @@ static int dispatch(int fd, int keep, const http_cfg_t *cfg,
         return keep ? 0 : -1;
     }
     if (!strcmp(path, "/api/fpga") && !strcmp(line, "GET")) {
-        char b[512];
-        int n = fpga_json(b, sizeof b);
-        if (n >= (int)sizeof b) n = (int)sizeof b - 1;
+        char *b = (char *)srv_buf;      /* не на стеке dispatch: он общий для всех запросов */
+        int n = fpga_json(b, 512);
+        if (n >= 512) n = 511;
         if (n > 0 && say(fd, keep, 200, "OK", "application/json", n, 0) == 0)
             wr_all(fd, b, (size_t)n);
         return keep ? 0 : -1;
@@ -1333,12 +2164,47 @@ static int dispatch(int fd, int keep, const http_cfg_t *cfg,
         api_fpga_flash(fd, keep, query);
         return keep ? 0 : -1;
     }
+    if (!strcmp(path, "/api/screen/stream") && !strcmp(line, "GET")) return api_screen_stream(fd);
     if (!strcmp(path, "/api/screen") && !strcmp(line, "GET")) {
-        api_screen(fd, keep);
+        api_screen(fd, keep, query);
+        return keep ? 0 : -1;
+    }
+    if (!strcmp(path, "/api/font") && !strcmp(line, "GET")) {
+        api_font(fd, keep);
+        return keep ? 0 : -1;
+    }
+    if (!strcmp(path, "/api/audio") && !strcmp(line, "GET")) {
+        api_audio(fd, keep, query);
         return keep ? 0 : -1;
     }
     if (!strcmp(path, "/api/palog") && !strcmp(line, "GET")) {
         api_palog(fd, keep);
+        return keep ? 0 : -1;
+    }
+    /* Какую морду отдавать по «/». Распоряжение — под подписью, как всё. */
+    if (!strcmp(path, "/api/ui") && !strcmp(line, "POST")) {
+        unsigned long ui = qval(query, "n", UI_COUNT);
+        char out[32];
+        int n;
+        if (ui >= UI_COUNT || !cfg->ui_set || cfg->ui_set((int)ui) < 0) {
+            fail(fd, keep, 400, "Bad Request", "n is 0, 1 or 2");
+            return keep ? 0 : -1;
+        }
+        n = snprintf(out, sizeof out, "{\"ui\":%lu}\n", ui);
+        if (say(fd, keep, 200, "OK", "application/json", n, 0) == 0) wr_all(fd, out, (size_t)n);
+        return keep ? 0 : -1;
+    }
+    /* Громкость одного источника, сразу (морда двигает её стрелками):
+     * POST /api/board/vol?src=0..7&vol=0..15 (hdl/mixer.v, слой пользователя). */
+    if (!strcmp(path, "/api/board/vol") && !strcmp(line, "POST")) {
+        unsigned long sv = qval(query, "src", 99), vv = qval(query, "vol", 99);
+        if (!board_has_mix()) fail(fd, keep, 501, "Not Implemented", "board not found");
+        else if (board_set_vol((int)sv, (int)vv) != 0) fail(fd, keep, 400, "Bad Request", "src 0..7, vol 0..15");
+        else {
+            const char *b = "{\"ok\":true}\n";
+            if (say(fd, keep, 200, "OK", "application/json", (int)strlen(b), "Cache-Control: no-store\r\n") == 0)
+                wr_all(fd, b, strlen(b));
+        }
         return keep ? 0 : -1;
     }
     if (!strcmp(path, "/api/board/settings") && !strcmp(line, "POST")) {
@@ -1361,7 +2227,17 @@ static int dispatch(int fd, int keep, const http_cfg_t *cfg,
             wr_all(fd, b, strlen(b));
         return keep ? 0 : -1;
     }
-    /* Заморозка защёлки адреса — опыт, разбор в fpga/hdl/vu_bus.v. Уровень в ПЛИС,
+    /* Счётчик падений платы (main_esp.c) — обнуляется только так. */
+    if (!strcmp(path, "/api/health/clear") && !strcmp(line, "POST")) {
+        const char *b = "{\"ok\":true}\n";
+        if (!cfg->health_clear || cfg->health_clear() < 0)
+            fail(fd, keep, 501, "Not Implemented", "no crash counter on this build");
+        else if (say(fd, keep, 200, "OK", "application/json",
+                     (long)strlen(b), 0) == 0)
+            wr_all(fd, b, strlen(b));
+        return keep ? 0 : -1;
+    }
+    /* Заморозка защёлки адреса — опыт, разбор в hdl/vu_bus.v. Уровень в ПЛИС,
      * по сбросу кристалла возвращается в ноль. */
     if ((!strcmp(path, "/api/ceby/cas") || !strcmp(path, "/api/ceby/stb"))
         && !strcmp(line, "POST")) {
@@ -1456,14 +2332,66 @@ static int dispatch(int fd, int keep, const http_cfg_t *cfg,
         fail(fd, keep, 405, "Method Not Allowed", "GET and PUT only");
         return keep ? 0 : -1;
     }
+    if ((!strcmp(path, "/api/soft") || !strncmp(path, "/api/soft/", 10)) && !strcmp(line, "GET")) {
+        api_soft(fd, keep, path[9] ? path + 10 : "");
+        return keep ? 0 : -1;
+    }
+    /* файлы карты и винт-папка — общий с rev4 API (см. api_sd_ls) */
+    if (!strcmp(path, "/api/sd/ls") && !strcmp(line, "GET")) return api_sd_ls(fd, keep, query);
+    if (!strcmp(path, "/api/sd/get") && !strcmp(line, "GET")) return api_sd_get(fd, keep, query);
+#ifdef ESP_PLATFORM
+    if (!strcmp(path, "/api/sd/bench") && !strcmp(line, "GET")) return api_sd_bench(fd, keep, query);
+#endif
+    /* Замер сети без карты и файлов (16.12.2026): GET /api/netbench?kb=N отдаёт N КБ нулей из srv_buf */
+    if (!strcmp(path, "/api/netbench") && !strcmp(line, "GET")) {
+        long left = (long)qval(query, "kb", 256) * 1024;
+        if (left > 8L * 1024 * 1024) left = 8L * 1024 * 1024;
+        memset(srv_buf, 0, SRV_BUF);
+        if (say(fd, keep, 200, "OK", "application/octet-stream", left, 0) != 0) return -1;
+        while (left > 0) {
+            size_t k = left > SRV_BUF ? SRV_BUF : (size_t)left;
+            if (wr_all(fd, srv_buf, k) < 0) return -1;
+            left -= (long)k;
+        }
+        return keep ? 0 : -1;
+    }
+    if (!strcmp(path, "/api/sd/put") && !strcmp(line, "POST")) {
+        api_sd_put(fd, keep, query, bodybuf, body_len);
+        return keep ? 0 : -1;
+    }
+    if (!strcmp(path, "/api/sd/mv") && !strcmp(line, "GET")) { api_sd_mvrm(fd, keep, query, 1); return keep ? 0 : -1; }
+    if (!strcmp(path, "/api/sd/rm") && !strcmp(line, "POST")) { api_sd_mvrm(fd, keep, query, 0); return keep ? 0 : -1; }
+    if ((!strcmp(path, "/api/sd/mkdir") || !strcmp(path, "/api/sd/rmdir")) && !strcmp(line, "POST")) {
+        api_sd_dir(fd, keep, query, path[8] == 'm');
+        return keep ? 0 : -1;
+    }
+    if (!strcmp(path, "/api/hdd/list") && !strcmp(line, "GET")) return api_hdd_list(fd, keep, 0);
+    if (!strcmp(path, "/api/hdd/rescan") && !strcmp(line, "POST")) return api_hdd_list(fd, keep, 1);
+    /* rev5: SD-карта, квазидиск, живая дискета (hdd_esp.c). */
+    if (!strncmp(path, "/api/rev5", 9)) {
+        char *out = (char *)srv_buf;      /* общий буфер сервера, serve.h */
+        int code = rev5_api(line, path, query ? query : "", out, SRV_BUF);
+        if (code) {
+            size_t n = strlen(out);
+            if (code == 200) {
+                if (say(fd, keep, 200, "OK", "application/json", (long)n,
+                        "Cache-Control: no-store\r\n") == 0)
+                    wr_all(fd, out, n);
+            } else fail(fd, keep, code, code == 404 ? "Not Found" : code == 409 ? "Conflict"
+                                       : code == 503 ? "Service Unavailable" : "Bad Request", out);
+            return keep ? 0 : -1;
+        }
+    }
     fail(fd, keep, 404, "Not Found", "no such path");
     return keep ? 0 : -1;
 }
 
 int http_request(int fd, const http_cfg_t *cfg)
 {
-    char hdr[HDR_MAX + 1], *body, *line, *path, *query, *ver;
-    char signed_path[PATH_MAX_ + 64];
+    /* static: цикл сервера однопоточный (serve.c), http_request не вложен сам в себя. На стеке главной задачи эти
+     * ~2,4 КБ делали кадр 3,6 КБ, и с -O2 запись по WebDAV переполняла 8 КБ (16.12.2026). */
+    static char hdr[HDR_MAX + 1], signed_path[PATH_MAX_ + 64];
+    char *body, *line, *path, *query, *ver;
     uint8_t body_hash[SHA256_SIZE], *bodybuf = 0;
     size_t got = 0, body_have = 0;
     long body_len = 0;
@@ -1483,6 +2411,7 @@ int http_request(int fd, const http_cfg_t *cfg)
             return -1;
         }
     }
+    resp_t0 = now_s();              /* срок ответа (wr_all) — и для 304 без say */
     body = strstr(hdr, "\r\n\r\n") + 4;
     body_have = got - (size_t)(body - hdr);
 
@@ -1516,6 +2445,13 @@ int http_request(int fd, const http_cfg_t *cfg)
     query = strchr(path, '?');
     if (query) *query++ = '\0';
 
+    /* WebDAV к SD-карте (dav.h): свой вход по Basic, мимо подписи — клиенты
+     * WebDAV её не умеют. Пускает только в /dav, ни в один вызов платы. */
+    if (!strncmp(path, "/dav", 4) && (path[4] == '\0' || path[4] == '/')) {
+        sdput_close();                  /* размеры и файлы — настоящие (sd_put.c) */
+        return dav_request(fd, keep, line, path + 4, hdr, body, body, body_have, body_len);
+    }
+
     /* Вызов выдаётся БЕЗ подписи — с него всё и начинается. Состояния он не
      * заводит (см. auth.h), поэтому дёргать его без счёта бесполезно. */
     if (!strcmp(path, "/api/challenge") && !strcmp(line, "GET")) {
@@ -1544,6 +2480,7 @@ int http_request(int fd, const http_cfg_t *cfg)
      * подписью, новая прошивка объявляется загрузочной. Не сошёлся — раздел
      * остаётся невостребованным, будто ничего и не было. */
     if (!strncmp(path, "/api/ota", 8) && !strcmp(line, "POST")) {
+        sdput_close();                  /* после OTA — перезапуск */
         return api_ota(fd, keep, cfg, path, signed_path, line,
                        hdr, body, body_have, body_len);
     }
@@ -1556,7 +2493,7 @@ int http_request(int fd, const http_cfg_t *cfg)
             fail(fd, keep, 413, "Payload Too Large", "body over the limit");
             return keep ? 0 : -1;
         }
-        bodybuf = malloc((size_t)body_len);
+        bodybuf = body_fits(body_len) ? big_alloc((size_t)body_len) : 0;
         if (!bodybuf) {
             if (drain(fd, body_len, (const uint8_t *)body, body_have) < 0) keep = 0;
             fail(fd, keep, 503, "Service Unavailable", "out of memory");
@@ -1600,9 +2537,21 @@ int http_request(int fd, const http_cfg_t *cfg)
         }
     }
 
+    if (!hdr_val(hdr, body, "If-None-Match", req_inm, sizeof req_inm)) req_inm[0] = '\0';
     {
         int r = dispatch(fd, keep, cfg, line, path, query, bodybuf, body_len);
         free(bodybuf);
         return r;
     }
+}
+
+/* http_serve_conn убрана. Она обслуживала соединение сама, но её никто не
+   звал: сервер устроен иначе — один цикл на все сокеты, см. serve.c. Пока она
+   лежала здесь, казалось, что TCP_NODELAY выставлен, а он не выставлялся
+   нигде. Мёртвый код опасен ровно этим: он отвечает на вопрос, которого ему не
+   задавали. */
+
+void http_tick(uint32_t now)
+{
+    sdput_tick(now);                    /* заливка на карту замолчала — закрыть файл */
 }

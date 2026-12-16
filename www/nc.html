@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<script>
+/* Телефон, открывший плату по «/», — в мобильную морду (/m.html). Только по
+   «/»: настольная морда, открытая своим адресом, остается. «Полная версия» в
+   мобильной ставит combolite.full на вкладку. */
+try {
+  if (location.pathname === '/' && !sessionStorage.getItem('combolite.full') &&
+      matchMedia('(pointer: coarse) and (max-width: 600px), (pointer: coarse) and (max-height: 500px)').matches)
+    location.replace('/m.html');
+} catch (e) {}
+</script>
+<meta name="color-scheme" content="dark">
+<title>ComboLite NC</title>
+<!-- NC: текстовая морда платы в духе Norton Commander. Вся логика — в
+     /nc.mjs, экран и диалоги — /nc_tui.mjs, разговор с платой — /nc_core.mjs.
+     Проводник (index.html) от неё не зависит, и она от него тоже. -->
+<style>
+@font-face {
+  font-family: IBMVGA;
+  src: url(/vendor/ibmvga.woff) format('woff');
+  font-display: block;
+}
+:root { --k: 1; }
+html, body {
+  margin: 0; height: 100%; background: #000; overflow: hidden;
+  -webkit-text-size-adjust: none; text-size-adjust: none;
+}
+body { display: flex; align-items: center; justify-content: center; }
+#scr {
+  font-family: IBMVGA, monospace;
+  font-size: calc(16px * var(--k));
+  line-height: calc(16px * var(--k));
+  white-space: pre;
+  cursor: default;
+  user-select: none; -webkit-user-select: none;
+  -webkit-font-smoothing: none;
+  font-smooth: never;
+  touch-action: manipulation;
+}
+#scr > div { height: calc(16px * var(--k)); overflow: hidden; }
+/* Курсор как у текстового режима: две нижние строки знакоместа, мигает. */
+.cur { box-shadow: inset 0 calc(-2px * var(--k)) 0 currentColor; animation: blink 1s steps(1) infinite; }
+@keyframes blink { 50% { box-shadow: none } }
+#kbd { position: fixed; left: 0; bottom: 0; width: 1px; height: 1px; opacity: 0; border: 0; padding: 0; }
+/* Секрет при входе — настоящее поле пароля поверх нарисованного: его видят
+   менеджеры паролей (1Password), как у «Плиток». Само прозрачное, звёздочки
+   рисует NC. */
+#login { position: fixed; margin: 0; }
+#login[hidden] { display: none; }
+#pw {
+  position: absolute; inset: 0; width: 100%; height: 100%; box-sizing: border-box;
+  margin: 0; padding: 0; border: 0; outline: 0; background: transparent;
+  color: transparent; caret-color: transparent; font: inherit;
+}
+#vscr {
+  position: fixed; inset: 0; margin: auto;
+  width: min(100vw, calc((100vh - calc(16px * var(--k))) * 4 / 3));
+  aspect-ratio: 4 / 3;
+  image-rendering: pixelated;
+  background: #000;
+}
+#vscr[hidden] { display: none; }
+</style>
+</head>
+<body>
+<div id="scr"></div>
+<canvas id="vscr" width="256" height="256" hidden></canvas>
+<input id="kbd" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" aria-label="keyboard">
+<form id="login" hidden><input id="pw" type="password" name="password" autocomplete="current-password" aria-label="secret"></form>
+<script type="module" src="/nc.mjs"></script>
+</body>
+</html>

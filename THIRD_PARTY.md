@@ -8,7 +8,7 @@ GNU GPL v3 ([LICENSE](LICENSE)), плата — под CERN-OHL-S v2
 
 | что | где у нас | откуда | условия |
 |---|---|---|---|
-| загрузчик BOOT26 (2 КБ) | `fpga/hdl/vendor/boot26/`, постоянной в `fpga/hdl/boot_rom.v` | ImproverX, [github.com/ImproverX/BOOTROM](https://github.com/ImproverX/BOOTROM), коммит `37deb077d6e6cae94cb1f6a0e869cf8bf7fb3736`; исходник `BOOT26.asm` — там же | GNU GPL v3, текст — `fpga/hdl/vendor/boot26/LICENSE` |
+| подставной загрузчик `boots` v3.0 (2 КБ) | `fpga/hdl/vendor/boots3/`, постоянной в `fpga/hdl/boot_rom.v` | Тимошенко А. В. (TIMSoft), [caglrc.cc/scalar/ware/540](https://caglrc.cc/scalar/ware/540/), `boots3.zip`; sha256 `BOOTS.BIN` — `cb5a7173f4a6abbd34721eba42b13914e653720daa89f370201716983ca97d6c`. Наша правка — `BOOTSq.bin` (исходник `bootq.asm`): выбор устройства и запрос к ESP | freeware: «может распространяться свободно при условии отсутствия прямой коммерческой выгоды» (`BOOTS.TXT`, п. 1); подробности — `fpga/hdl/vendor/boots3/README.md` |
 | ядро контроллера дисковода, совместимое с КР1818ВГ93 | `fpga/hdl/vendor/fdc1793/` | IanPo (zx-pk.ru) — исходное ядро для компьютера Firefly; andykarpov — переработка для Karabas-Go; solegstar — [github.com/solegstar/FDC1793-Emul](https://github.com/solegstar/FDC1793-Emul); модуль CRC — генератор Easics NV | лицензия авторами не указана, шапки файлов сохранены |
 | ядро звука YM2149 | `fpga/hdl/ym2149.v` — перевод с VHDL на Verilog | `quartus/src/ay/ym2149.vhd` из [svofski/vector06c-lesshadoks](https://github.com/svofski/vector06c-lesshadoks) | у файла автор и лицензия не указаны; репозиторий в целом — модифицированная BSD (ниже) |
 | обвязка AY | `fpga/hdl/ay_iface.v` | `quartus/src/ay/ayglue.v` из svofski/vector06c-lesshadoks | модифицированная BSD (ниже) |
@@ -49,9 +49,27 @@ NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
+## Прошивка ESP
+
+| что | где у нас | откуда | условия |
+|---|---|---|---|
+| декодер MP3 minimp3 | `firmware/vendor/minimp3/` | [github.com/lieff/minimp3](https://github.com/lieff/minimp3) | CC0 1.0, текст — `firmware/vendor/minimp3/LICENSE` |
+| проигрыватель модулей micromod | `firmware/vendor/micromod/` | Martin Cameron, [github.com/martincameron/micromod](https://github.com/martincameron/micromod) | модифицированная BSD (3 пункта), текст — `firmware/vendor/micromod/licence.txt` |
+| шрифт Terminus 4.49.1 для текстового режима 80x25 | `firmware/vendor/terminus/`, таблица в `firmware/font866.c` | Dimitar Zhekov, [terminus-font.sourceforge.net](https://terminus-font.sourceforge.net) | SIL Open Font License 1.1, текст — `firmware/vendor/terminus/OFL.TXT` |
+| ядро блиттера | `firmware/vendor/blit2/` | то же ядро, что в эмуляторах «Вектора» автора ComboLite; с расширением TEXT, описанным в `firmware/vendor/blit2/README.txt` | GNU GPL v3, как весь репозиторий |
+
 ## Веб-интерфейс
 
 | что | где у нас | откуда | условия |
 |---|---|---|---|
 | Preact 10.24.3 и hooks | `www/vendor/preact.mjs`, `www/vendor/hooks.mjs` | [preactjs.com](https://preactjs.com), файлы без изменений | MIT |
 | htm 3.1.1 | `www/vendor/htm.mjs` | [github.com/developit/htm](https://github.com/developit/htm), файл без изменений | Apache-2.0 |
+| шрифт PxPlus IBM VGA 8x16 (`WebPlus_IBM_VGA_8x16.woff`) | `www/vendor/ibmvga.woff` | VileR, The Ultimate Oldschool PC Font Pack 2.2, [int10h.org/oldschool-pc-fonts](https://int10h.org/oldschool-pc-fonts/) | Creative Commons Attribution-ShareAlike 4.0 |
+
+Откуда что взято и как проверено — `www/vendor/README.md`.
+
+## Программы для «Вектора»
+
+Исполняемые файлы в `software/` — свои. Шрифт 6x10 в `TERM.COM` и других
+программах — misc-fixed 6x10 из набора ucs-fonts Маркуса Куна (общественное
+достояние: в файле `6x10.bdf` строка «Public domain terminal emulator font»).

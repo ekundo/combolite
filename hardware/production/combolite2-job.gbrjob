@@ -5,7 +5,7 @@
       "Application": "Pcbnew",
       "Version": "10.0.5"
     },
-    "CreationDate": "2026-10-10T21:44:21+03:00"
+    "CreationDate": "2026-12-16T21:43:50+02:00"
   },
   "GeneralSpecs": {
     "ProjectId": {
@@ -19,24 +19,24 @@
     },
     "LayerNumber": 6,
     "BoardThickness": 1.6,
-    "Finish": "ENIG"
+    "Finish": "OSP"
   },
   "DesignRules": [
     {
       "Layers": "Outer",
-      "PadToPad": 0.127,
-      "PadToTrack": 0.127,
-      "TrackToTrack": 0.127,
-      "MinLineWidth": 0.127
+      "PadToPad": 0.15,
+      "PadToTrack": 0.15,
+      "TrackToTrack": 0.15,
+      "MinLineWidth": 0.15
     },
     {
       "Layers": "Inner",
       "PadToPad": 0.0,
       "PadToTrack": 0.0,
-      "TrackToTrack": 0.127,
-      "MinLineWidth": 0.127,
-      "TrackToRegion": 0.25,
-      "RegionToRegion": 0.25
+      "TrackToTrack": 0.15,
+      "MinLineWidth": 0.15,
+      "TrackToRegion": 0.2,
+      "RegionToRegion": 0.2
     }
   ],
   "FilesAttributes": [
@@ -118,7 +118,7 @@
     },
     {
       "Type": "SolderMask",
-      "Color": "Black",
+      "Color": "Green",
       "Thickness": 0.01,
       "Name": "Top Solder Mask"
     },
@@ -189,7 +189,7 @@
     },
     {
       "Type": "SolderMask",
-      "Color": "Black",
+      "Color": "Green",
       "Thickness": 0.01,
       "Name": "Bottom Solder Mask"
     },

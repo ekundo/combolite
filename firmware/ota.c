@@ -1,18 +1,116 @@
 /* Приём обновления. См. ota.h. */
 #include "sdkconfig.h"
 
+#include <stdio.h>
 #include <string.h>
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
 #include "esp_app_desc.h"
+#include "esp_log.h"
 #include "esp_ota_ops.h"
 #include "esp_system.h"
 #include "esp_partition.h"
 #include "esp_spiffs.h"
+#include "esp_timer.h"
 
 #include "ota.h"
+#include "http.h"
+#include "crashlog.h"
+
+static const char *TAG = "ota";
+
+/* ДОЛГИЕ ПРОВЕРКИ ОБРАЗА — НА ПРИОРИТЕТЕ ПРОСТОЯ (17.11.2026). OTA под игрой
+ * с проигрывателем PCM кончилась сбросом по сторожу задач: esp_ota_end сверял
+ * хеш 1,3 МБ прошивки (esp_image_verify: SHA по блокам прямо из флеша через
+ * кэш, без отдачи ядра), и задача main 10 с не отпускала ядро 0 — IDLE0 не
+ * отметился у сторожа. В загрузчике та же заливка целиком шла 9-10 с; под PCM
+ * ядра и кэш делят pcm (5), hdd4 (4), cpy (3), и по одной выборке не понять,
+ * медленно было или висло.
+ *
+ * Поэтому на время вызова задача опускается до приоритета простоя. IDLE того
+ * же приоритета получает ядро по кванту (configUSE_TIME_SLICING 1 в
+ * FreeRTOSConfig.h) и кормит сторожа из idle hook (idle_hook_cb в
+ * task_wdt.c). Цена — до половины ядра: получив квант, простой спит в waiti
+ * до следующего тика. Настоящее зависание сторож теперь не поймает, поэтому
+ * свой таймер на SLOW_MAX_S: строка в журнал (кольцо пишется сразу и
+ * переживает перезапуск — eslog.c), причина в crashlog (после старта видна в
+ * /api/info) и перезапуск. Прошивка при этом прежняя: otadata переписывается
+ * после проверки. Время каждого вызова — в журнал, чтобы на плате было видно,
+ * сколько оно на деле.
+ *
+ * Проверка идёт дважды: esp_ota_set_boot_partition зовёт esp_image_verify
+ * снова. Пути «объявить загрузочным без проверки» в ESP-IDF 5.3 нет
+ * (esp_rewrite_ota_data — static), а писать otadata своим кодом — значит
+ * повторять формат и состояние отката из IDF; вернуться к этому, если замер
+ * покажет, что вторая проверка долгая. Прежний приоритет берётся uxTaskPriorityGet: он с
+ * наследованием, но main и update зовут сюда, не держа мьютексов. */
+#define SLOW_MAX_S 60
+
+typedef struct {
+    const char *what;
+    UBaseType_t pri;
+    int64_t t0;
+} slow_t;
+
+static esp_timer_handle_t slow_tmr;
+static const char *slow_what;
+
+static void slow_stuck(void *arg)
+{
+    static char why[48];
+    (void)arg;
+    ESP_LOGE(TAG, "%s stuck for %d s, restarting", slow_what, SLOW_MAX_S);
+    snprintf(why, sizeof why, "ota: %s stuck %d s", slow_what, SLOW_MAX_S);
+    crashlog_mark(why);
+    esp_restart();
+}
+
+static void slow_begin(slow_t *s, const char *what)
+{
+    const esp_timer_create_args_t a = { .callback = slow_stuck, .name = "otaslow" };
+
+    s->what = what;
+    s->pri = uxTaskPriorityGet(NULL);
+    slow_what = what;
+    if (!slow_tmr && esp_timer_create(&a, &slow_tmr) != ESP_OK) slow_tmr = 0;
+    if (!slow_tmr || esp_timer_start_once(slow_tmr, SLOW_MAX_S * 1000000ULL) != ESP_OK)
+        ESP_LOGW(TAG, "%s: no stuck timer", what);
+    s->t0 = esp_timer_get_time();
+    vTaskPrioritySet(NULL, tskIDLE_PRIORITY);
+}
+
+static esp_err_t slow_end(slow_t *s, esp_err_t e)
+{
+    vTaskPrioritySet(NULL, s->pri);
+    if (slow_tmr) esp_timer_stop(slow_tmr);
+    ESP_LOGI(TAG, "%s: %lu ms, %s", s->what,
+             (unsigned long)((esp_timer_get_time() - s->t0) / 1000), esp_err_to_name(e));
+    return e;
+}
+
+void ota_www_tag(void)
+{
+    const esp_partition_t *part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA,
+                                        ESP_PARTITION_SUBTYPE_DATA_SPIFFS, "www");
+    uint8_t h[32];
+    slow_t sl;
+    int i;
+
+    http_www_tag[0] = '\0';
+    if (!part) return;
+    /* 832 КБ тем же SHA из флеша, что и проверка прошивки: и после заливки
+       морды под игрой, и при старте */
+    slow_begin(&sl, "www hash");
+    if (slow_end(&sl, esp_partition_get_sha256(part, h)) != ESP_OK) return;
+    for (i = 0; i < 8; i++) {
+        static const char hx[] = "0123456789abcdef";
+        http_www_tag[2 * i]     = hx[h[i] >> 4];
+        http_www_tag[2 * i + 1] = hx[h[i] & 15];
+    }
+    http_www_tag[16] = '\0';
+}
 
 static const char *TAG_ERR;          /* беда, о которой скажем наружу */
 static esp_ota_handle_t app_h;       /* приём прошивки */
@@ -82,12 +180,18 @@ int ota_finish(int ok)
     if (ok && done != want) ok = 0, TAG_ERR = "fewer bytes than promised";
 
     if (what == OTA_APP) {
-        esp_err_t e = ok ? esp_ota_end(app_h) : ESP_FAIL;
+        esp_err_t e = ESP_FAIL;
+        slow_t sl;
+        if (ok) {
+            slow_begin(&sl, "image check");
+            e = slow_end(&sl, esp_ota_end(app_h));
+        }
         app_h = 0;
         kind = -1;
         if (!ok) { if (!TAG_ERR) TAG_ERR = "signature did not match"; return -1; }
         if (e != ESP_OK) return fail("the image did not pass its own checks");
-        if (esp_ota_set_boot_partition(part) != ESP_OK)
+        slow_begin(&sl, "boot switch");
+        if (slow_end(&sl, esp_ota_set_boot_partition(part)) != ESP_OK)
             return fail("cannot switch to the new firmware");
         return 0;
     }
@@ -99,6 +203,7 @@ int ota_finish(int ok)
         esp_vfs_spiffs_conf_t fs = { .base_path = "/www", .partition_label = "www",
                                      .max_files = 4, .format_if_mount_failed = false };
         esp_vfs_spiffs_register(&fs);
+        ota_www_tag();          /* морда другая — и метка ETag другая */
     }
     if (!ok) { if (!TAG_ERR) TAG_ERR = "signature did not match"; return -1; }
     return 0;

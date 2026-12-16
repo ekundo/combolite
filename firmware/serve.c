@@ -5,7 +5,8 @@
 
 #include <errno.h>
 /* sys/poll.h, а не poll.h: в ESP-IDF есть только первый (newlib кладёт его в
-   platform_include/sys). */
+   platform_include/sys). На маке работают оба, так что общий файл берёт тот,
+   что понимают обе стороны. */
 #include <sys/poll.h>
 #include <stdio.h>
 #include <string.h>
@@ -24,10 +25,12 @@
 #define NBD_CONNS    2
 
 volatile sig_atomic_t srv_stopped;
+uint8_t srv_buf[SRV_BUF] __attribute__((aligned(8)));     /* и под структуры */
 
 struct conn {
     int    fd;
     int    is_nbd;
+    int    stream;              /* поток кадров экрана (http.c): плата шлёт сама, запросов от клиента нет */
     time_t last;                /* когда в нём последний раз что-то было */
 };
 
@@ -38,6 +41,30 @@ static time_t now_s(void)
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return ts.tv_sec;
+}
+
+/* Закрыть, не дожидаясь клиента (17.11.2026). Обычный close оставляет
+ * неподтверждённое в lwIP: соединение досылает его, пока не кончатся повторы
+ * (TCP_MAXRTX), а это минуты, и всё это время держит буфер отправки — до 5,7 КБ
+ * на соединение. На плате №1 после сбоя сети свободной кучи оставалось 6 КБ ещё
+ * через пять минут. С нулевым linger lwIP сбрасывает соединение, только если в
+ * нём что-то осталось; всё подтверждено — закрывает как обычно (api_msg.c,
+ * lwip_netconn_do_close_internal). Для брошенных: молчащих, оборванных,
+ * вытесненных. */
+static void close_now(int fd)
+{
+    struct linger lg = { 1, 0 };
+    setsockopt(fd, SOL_SOCKET, SO_LINGER, &lg, sizeof lg);
+    close(fd);
+}
+
+/* Самое давнее соединение браузера — или -1, если все NBD. */
+static int oldest_http(const struct conn *c, int n)
+{
+    int k, old = -1;
+    for (k = 0; k < n; k++)
+        if (!c[k].is_nbd && (old < 0 || c[k].last < c[old].last)) old = k;
+    return old;
 }
 
 int srv_run(http_cfg_t *hc, net_cfg_t *nc, int once)
@@ -73,8 +100,12 @@ int srv_run(http_cfg_t *hc, net_cfg_t *nc, int once)
         /* Пока привод поднимается, оборачиваемся чаще: шаг сброса делается
          * раз в виток, и на секундном опросе готовность замечалась бы с
          * секундным опозданием. */
-        r = poll(p, (unsigned)nfds,
-                 ata_drive_state() == ATA_DRIVE_RESET ? 200 : 1000);
+        {   int any_stream = 0;
+            for (i = 0; i < nc_used; i++) if (c[i].stream) any_stream = 1;
+            /* Поток кадров: витки по 2 мс, чтобы кадр уходил почти сразу после появления. */
+            r = poll(p, (unsigned)nfds,
+                     any_stream ? 2 : ata_drive_state() == ATA_DRIVE_RESET ? 200 : 1000);
+        }
         if (srv_stopped) break;
         if (r < 0) { if (errno == EINTR) continue; break; }
         t = now_s();
@@ -84,7 +115,8 @@ int srv_run(http_cfg_t *hc, net_cfg_t *nc, int once)
         ata_tick();
         /* И один шаг узлов ПЛИС: перезалитой ПЛИС вернуть настройки. */
         board_tick();
-        fpga_tick((uint32_t)t);     /* брошенную загрузку образа ПЛИС -- выбросить */
+        fpga_tick((uint32_t)t);     /* брошенную загрузку образа ПЛИС — выбросить */
+        if (hc) http_tick((uint32_t)t); /* замолчавшую заливку на карту — закрыть */
 
         /* Сперва уже принятые: по ОДНОМУ запросу за виток. Так ни долгий сеанс
          * NBD, ни соединение браузера не запирают остальных.
@@ -95,22 +127,39 @@ int srv_run(http_cfg_t *hc, net_cfg_t *nc, int once)
         for (i = 0; i < nc_used; i++) {
             int ev = p[nl + i].revents;
 
+            /* 1 — закрыть как обычно (ответ с Connection: close должен
+             * дойти целиком), 2 — бросить (close_now). */
             drop[i] = 0;
-            if (ev & (POLLHUP | POLLERR)) drop[i] = 1;
-            else if (ev & POLLIN) {
+            if (ev & (POLLHUP | POLLERR | POLLNVAL)) drop[i] = 2;
+            else if (c[i].stream) {
+                char junk[32];
                 c[i].last = t;
-                drop[i] = (c[i].is_nbd ? nbd_request(c[i].fd, nc)
-                                       : http_request(c[i].fd, hc)) < 0;
+                /* от зрителя ничего не ждём: прочесть и выбросить, обрыв — закрыть */
+                if ((ev & POLLIN) && recv(c[i].fd, junk, sizeof junk, MSG_DONTWAIT) == 0) drop[i] = 2;
+                else if (http_stream_tick(c[i].fd) < 0) drop[i] = 2;
+            }
+            else if (ev & POLLIN) {
+                int rq;
+                c[i].last = t;
+                rq = c[i].is_nbd ? nbd_request(c[i].fd, nc) : http_request(c[i].fd, hc);
+                if (rq == 2 && !c[i].is_nbd) {          /* запрос оставил соединение потоком кадров */
+                    int k;
+                    for (k = 0; k < nc_used; k++)       /* зритель один: прежний поток закрыть */
+                        if (k != i && c[k].stream) drop[k] = 2;
+                    c[i].stream = 1;
+                    drop[i] = 0;
+                } else drop[i] = rq < 0;
             }
             else if (!c[i].is_nbd && t - c[i].last > HTTP_IDLE_S) {
                 /* Простаивающее соединение браузера занимает место. У NBD так
                  * нельзя: смонтированный диск может молчать часами. */
-                drop[i] = 1;
+                drop[i] = 2;
             }
         }
         {   int w = 0;
             for (i = 0; i < nc_used; i++) {
-                if (drop[i]) { close(c[i].fd); done++; }
+                if (drop[i] == 2) { if (c[i].stream) http_stream_closed(c[i].fd); close_now(c[i].fd); done++; }
+                else if (drop[i]) { if (c[i].stream) http_stream_closed(c[i].fd); close(c[i].fd); done++; }
                 else c[w++] = c[i];
             }
             nc_used = w;
@@ -124,17 +173,40 @@ int srv_run(http_cfg_t *hc, net_cfg_t *nc, int once)
             socklen_t plen = sizeof peer;
 
             if (!(p[i].revents & POLLIN)) continue;
+            /* Места нет — освободить ДО accept: гнёзд lwIP на всю плату
+             * десять (LWIP_MAX_SOCKETS), их делят ещё TLS, модем и XVC, и при
+             * полном сервере accept отказывал (ENFILE), а вытеснение ниже до
+             * дела не доходило — новые соединения получали сброс, пока
+             * давние не протухнут. */
+            if (nc_used >= MAX_CONNS) {
+                k = oldest_http(c, nc_used);
+                if (k >= 0) { close_now(c[k].fd); c[k] = c[--nc_used]; }
+            }
             fd = accept(lfd[i], (struct sockaddr *)&peer, &plen);
-            if (fd < 0) continue;
+            if (fd < 0) {
+                /* Гнёзд или памяти нет — отдать самое давнее соединение
+                 * браузера, чтобы следующая попытка клиента прошла. */
+                if ((errno == ENFILE || errno == EMFILE || errno == ENOMEM) &&
+                    (k = oldest_http(c, nc_used)) >= 0) {
+                    close_now(c[k].fd);
+                    c[k] = c[--nc_used];
+                }
+                continue;
+            }
 
-            /* Отключить алгоритм Нейгла НАДО ЗДЕСЬ, на принятом сокете: живой
-             * путь идёт через accept и http_request. Ответ уходит двумя
-             * посылками, заголовок и тело, и Нейгл вправе придержать вторую до
+            /* Отключить алгоритм Нейгла НАДО ЗДЕСЬ, на принятом сокете.
+             *
+             * Раньше это делалось в http_serve_conn — функции, которую никто не
+             * вызывает: живой путь идёт через accept и http_request мимо неё.
+             * То есть задержка не отключалась нигде, хотя по коду казалось, что
+             * отключена. Повод её убрать простой: ответ уходит двумя посылками,
+             * заголовок и тело, и Нейгл вправе придержать вторую до
              * подтверждения первой.
              *
              * ВЫИГРЫШ ИЗМЕРИТЬ НЕ УДАЛОСЬ, и придумывать его не будем. На плате
              * разброс от качества радио (десятки миллисекунд на запрос, см.
-             * wifi_rssi) больше самого эффекта. Так что это правка по
+             * wifi_rssi) больше самого эффекта, а на стенде петля подтверждает
+             * мгновенно, и Нейглу нечего придерживать. Так что это правка по
              * рассуждению, а не по замеру, — и знать об этом полезнее, чем
              * иметь в комментарии красивое число.
              *
@@ -162,6 +234,13 @@ int srv_run(http_cfg_t *hc, net_cfg_t *nc, int once)
              * читается целиком, и без него оборванный на середине заголовок
              * застопорил бы весь цикл. */
             setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+            /* И передачи (16.11.2026). Без него send ждал места в очереди lwIP
+             * вечно: под музыкой MP3 куча кончалась, очередь не уходила, и
+             * сервер — он однопоточный — вставал насовсем, новые соединения
+             * получали сброс (плата №1, больше 6 минут до сброса питания).
+             * С ним send через 5 с отдает ошибку, соединение закрывается и
+             * его память возвращается. */
+            setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
 
             for (k = 0; k < nc_used; k++) if (c[k].is_nbd) nbd_open++;
 
@@ -170,23 +249,19 @@ int srv_run(http_cfg_t *hc, net_cfg_t *nc, int once)
              * открывает соединения впрок пачкой, и следующий клиент получал бы
              * отказ на все десять секунд. Соединения NBD не трогаем — там
              * молчание в порядке вещей, диск может быть смонтирован без дела. */
-            if (nc_used >= MAX_CONNS) {
-                int old = -1;
-                for (k = 0; k < nc_used; k++)
-                    if (!c[k].is_nbd && (old < 0 || c[k].last < c[old].last))
-                        old = k;
-                if (old < 0) { close(fd); continue; }
-                close(c[old].fd);
-                c[old] = c[--nc_used];
+            if (nc_used >= MAX_CONNS) {     /* все места — NBD */
+                close_now(fd);
+                continue;
             }
 
             if ((lkind[i] == 1 && nbd_open >= NBD_CONNS) ||
                 (lkind[i] == 1 && nbd_greet(fd, nc) < 0)) {
-                close(fd);
+                close_now(fd);
                 continue;
             }
             c[nc_used].fd     = fd;
             c[nc_used].is_nbd = (lkind[i] == 1);
+            c[nc_used].stream = 0;
             c[nc_used].last   = t;
             nc_used++;
         }

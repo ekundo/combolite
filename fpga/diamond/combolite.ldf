@@ -1,8 +1,29 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<BaliProject version="3.2" title="combolite" device="LCMXO2-7000HE-4TG144C" default_implementation="impl1">
+<BaliProject version="3.2" title="rev5" device="LCMXO2-7000HE-4TG144C" default_implementation="impl1">
     <Options/>
     <Implementation title="impl1" dir="impl1" description="impl1" synthesis="synplify" default_strategy="Strategy1">
-        <Options def_top="rev4_top" top="rev4_top"/>
+        <Options def_top="rev5_top" top="rev5_top"/>
+        <Source name="../hdl/psram.v" type="Verilog" type_short="Verilog">
+            <Options/>
+        </Source>
+        <Source name="../hdl/psram_arb.v" type="Verilog" type_short="Verilog">
+            <Options/>
+        </Source>
+        <Source name="../hdl/ps_map.v" type="Verilog" type_short="Verilog">
+            <Options/>
+        </Source>
+        <Source name="../hdl/fb_snap.v" type="Verilog" type_short="Verilog">
+            <Options/>
+        </Source>
+        <Source name="../hdl/fb_pfetch.v" type="Verilog" type_short="Verilog">
+            <Options/>
+        </Source>
+        <Source name="../hdl/db_port.v" type="Verilog" type_short="Verilog">
+            <Options/>
+        </Source>
+        <Source name="../hdl/mixer.v" type="Verilog" type_short="Verilog">
+            <Options/>
+        </Source>
         <Source name="../hdl/audio.v" type="Verilog" type_short="Verilog">
             <Options/>
         </Source>
@@ -21,13 +42,31 @@
         <Source name="../hdl/bus_watch.v" type="Verilog" type_short="Verilog">
             <Options/>
         </Source>
+        <Source name="../hdl/esp_mem.v" type="Verilog" type_short="Verilog">
+            <Options/>
+        </Source>
         <Source name="../hdl/fakerom.v" type="Verilog" type_short="Verilog">
+            <Options/>
+        </Source>
+        <Source name="../hdl/fb_copy.v" type="Verilog" type_short="Verilog">
+            <Options/>
+        </Source>
+        <Source name="../hdl/snd_tap.v" type="Verilog" type_short="Verilog">
+            <Options/>
+        </Source>
+        <Source name="../hdl/pcm.v" type="Verilog" type_short="Verilog">
+            <Options/>
+        </Source>
+        <Source name="../hdl/fb_fetch.v" type="Verilog" type_short="Verilog">
             <Options/>
         </Source>
         <Source name="../hdl/fdc.v" type="Verilog" type_short="Verilog">
             <Options/>
         </Source>
         <Source name="../hdl/fdc_core.v" type="Verilog" type_short="Verilog">
+            <Options/>
+        </Source>
+        <Source name="../hdl/fdc_esp.v" type="Verilog" type_short="Verilog">
             <Options/>
         </Source>
         <Source name="../hdl/ide.v" type="Verilog" type_short="Verilog">
@@ -37,6 +76,9 @@
             <Options/>
         </Source>
         <Source name="../hdl/ide_cycle.v" type="Verilog" type_short="Verilog">
+            <Options/>
+        </Source>
+        <Source name="../hdl/ide_emu.v" type="Verilog" type_short="Verilog">
             <Options/>
         </Source>
         <Source name="../hdl/ide_remote.v" type="Verilog" type_short="Verilog">
@@ -57,11 +99,11 @@
         <Source name="../hdl/pll_fdc.v" type="Verilog" type_short="Verilog">
             <Options/>
         </Source>
+        <Source name="../hdl/rev5_top.v" type="Verilog" type_short="Verilog">
+            <Options top_module="rev5_top"/>
+        </Source>
         <Source name="../hdl/rom_sense.v" type="Verilog" type_short="Verilog">
             <Options/>
-        </Source>
-        <Source name="../hdl/rev4_top.v" type="Verilog" type_short="Verilog">
-            <Options top_module="rev4_top"/>
         </Source>
         <Source name="../hdl/scr_buf.v" type="Verilog" type_short="Verilog">
             <Options/>
@@ -72,16 +114,25 @@
         <Source name="../hdl/spi_slave.v" type="Verilog" type_short="Verilog">
             <Options/>
         </Source>
+        <Source name="../hdl/sram_ctl.v" type="Verilog" type_short="Verilog">
+            <Options/>
+        </Source>
         <Source name="../hdl/top.v" type="Verilog" type_short="Verilog">
+            <Options/>
+        </Source>
+        <Source name="../hdl/txt_fetch.v" type="Verilog" type_short="Verilog">
+            <Options/>
+        </Source>
+        <Source name="../hdl/txt_regs.v" type="Verilog" type_short="Verilog">
+            <Options/>
+        </Source>
+        <Source name="../hdl/vchan.v" type="Verilog" type_short="Verilog">
             <Options/>
         </Source>
         <Source name="../hdl/vi53.v" type="Verilog" type_short="Verilog">
             <Options/>
         </Source>
         <Source name="../hdl/vi53_tick.v" type="Verilog" type_short="Verilog">
-            <Options/>
-        </Source>
-        <Source name="../hdl/vchan.v" type="Verilog" type_short="Verilog">
             <Options/>
         </Source>
         <Source name="../hdl/vid_fetch.v" type="Verilog" type_short="Verilog">

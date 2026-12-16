@@ -1,0 +1,58 @@
+# Плата rev5 (ESP32-S3-WROOM-1U-N8R2), поверх sdkconfig.defaults и
+# sdkconfig.defaults.esp32s3. Сборка:
+#   idf.py -B build-rev5 -DSDKCONFIG=build-rev5/sdkconfig \
+#     -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.esp32s3;sdkconfig.defaults.rev5" \
+#     set-target esp32s3 build
+CONFIG_COMBO_REV5=y
+
+# Такт FreeRTOS 1 мс: винт опрашивается раз в такт (fw/hdd_esp.c), и это
+# задержка ответа на каждую команду «Вектора». На 100 Гц было бы 10 мс на
+# сектор.
+CONFIG_FREERTOS_HZ=1000
+
+# N8R2: флеш 8 МБ, PSRAM 2 МБ на четырёх линиях (doc/NEXT.md, 12.1).
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=n
+CONFIG_ESPTOOLPY_FLASHSIZE_8MB=y
+CONFIG_ESPTOOLPY_FLASHSIZE="8MB"
+# Разделы под 8 МБ: прошивки по 3 МБ (partitions-rev5.csv).
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions-rev5.csv"
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_MODE_QUAD=y
+
+# Длинные имена на карте (vector.hdd, kvaz1.edd — влезают и в 8.3, но
+# папки дискет потом — нет).
+CONFIG_FATFS_LFN_HEAP=y
+
+# Метка тома карты — её имя в мордах, как «Macintosh HD» (f_getlabel).
+CONFIG_FATFS_USE_LABEL=y
+
+# JTAG к ПЛИС: ESP шьёт её по JTAG на IO4..IO7, бывших линиях SSPI
+# (doc/NEXT.md, 14). Явно, а не умолчанием Kconfig: sdkconfig, заведённый до
+# этой правки, держал бы выводы rev2 (26, 27, 25, 33), а у S3 26..32 — флеш.
+CONFIG_COMBO_PIN_TCK=4
+CONFIG_COMBO_PIN_TMS=5
+CONFIG_COMBO_PIN_TDI=6
+CONFIG_COMBO_PIN_TDO=7
+
+# TLS в PSRAM: рукопожатие с RSA брало ~35 КБ внутренней кучи, а свободно было 30
+# (16.12.2026: обновление «postponed», TEST «Сеть Wi-Fi и TLS» - ОШ 5).
+CONFIG_MBEDTLS_INTERNAL_MEM_ALLOC=n
+CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y
+
+# Окно отправки 10 сегментов вместо 4: при задержке Wi-Fi 30-100 мс 5760 байт дают потолок 50-60 КБ/с (16.12.2026)
+CONFIG_LWIP_TCP_SND_BUF_DEFAULT=14400
+CONFIG_LWIP_TCP_WND_DEFAULT=11520
+# Загрузка ЦП по задачам (/api/rev5/tasks): ищем, что душит Wi-Fi (16.12.2026)
+CONFIG_FREERTOS_USE_TRACE_FACILITY=y
+CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS=y
+CONFIG_FREERTOS_USE_STATS_FORMATTING_FUNCTIONS=y
+
+# Скорость сети (16.12.2026): 130-160 КБ/с вместо мегабит; -Og по умолчанию, 160 МГц, lwIP из флеша
+CONFIG_COMPILER_OPTIMIZATION_PERF=y
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
+# CONFIG_LWIP_IRAM_OPTIMIZATION is not set
+# Главная задача (там HTTP и WebDAV): с -O2 кадры выросли (http_request 3,6 КБ, dav_request 1,7 КБ, поверх них ESP_LOGI),
+# и запись 8 МБ по WebDAV переполнила 8 КБ (16.12.2026)
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
+# Окна TCP (замер /api/netbench на канале 11, 16.12.2026): 5760/5760 -> 345-609 КБ/с, 14400/11520 -> 500-1360, 28800/11520 -> 1750-1860.
+# Берём 14400/11520: неподтверждённое лежит во внутренней куче каждого соединения (rev4 fcc9089: 32 КБ x 8 соединений её съедали).

@@ -1,9 +1,11 @@
 /* Станция WiFi на ESP-IDF.
  *
  * Ничего сверх нужного: одна сеть, бесконечные попытки переподключения,
- * ожидание адреса.
+ * ожидание адреса. Точку доступа для настройки не делаем — учётные данные
+ * задаются при сборке через menuconfig и в дерево не попадают.
  */
 
+#include "crashlog.h"
 #include "roam.h"
 #include "wifi.h"
 
@@ -13,12 +15,19 @@
 #include "esp_netif.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
+#include "esp_system.h"
+#include "lwip/inet_chksum.h"
+#include "lwip/prot/icmp.h"
+#include "lwip/prot/ip4.h"
+#include "lwip/sockets.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 
+#include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #define BIT_GOT_IP  BIT0
 
@@ -30,8 +39,9 @@
  * сигнале нельзя: пинг остаётся приличным, а полоса падает так, что запрос на
  * 32 КБ идёт секунду.
  *
- * САМО ПРАВИЛО лежит в roam.c: это арифметика, и радио ей не нужно. Здесь
- * остаётся только радио — узнать сигнал, обойти эфир, разорвать связь. */
+ * САМО ПРАВИЛО лежит в roam.c: это арифметика, и проверяется она на маке, где
+ * радио нет вовсе (make -C fw run-roam). Здесь остаётся только радио — узнать
+ * сигнал, обойти эфир, разорвать связь. */
 #define ROAM_CHECK_S  30
 
 /* Сколько ждать, пока сеть переведёт нас сама, прежде чем взяться за дело
@@ -53,7 +63,7 @@ static esp_netif_t *ap_netif;
 
 /* Сторож эфира: определён ниже, рядом с обзором — им обоим нужен один и тот же
    поиск точек, и держать их врозь значило бы разносить одно дело по файлу. */
-static void roamer(void *arg);
+static void net_watch(void *arg);
 
 /* Режим настройки: объявлен здесь, потому что о нём должен знать обработчик
    событий, а живёт он ниже, рядом с самой настройкой. */
@@ -63,7 +73,7 @@ static int setup_on;
  *
  * 802.11k и v есть не у каждой точки, а в ESP-IDF они ещё и отключаемы: при
  * снятом CONFIG_ESP_WIFI_11KV_SUPPORT функций esp_wnm_* попросту НЕТ, и сборка
- * валится на линковке.
+ * валится на линковке — проверено, именно так она и упала.
  *
  * Поэтому весь разговор с сетью идёт через две обёртки. Без поддержки в сборке
  * они честно отвечают «сеть нас не переведёт», и работает прежний путь: обзор
@@ -131,10 +141,12 @@ static void on_event(void *arg, esp_event_base_t base, int32_t id, void *data)
          * адресе. Пауза не нужна и по существу: сама попытка подключения с
          * поиском сети занимает около секунды.
          *
-         * ПРИЧИНУ ПЕЧАТАЕМ, И С ПЕРВОГО РАЗА. Плата стоит внутри машины, журнал
-         * — единственный способ понять, почему её нет в сети, и разница между
-         * «пароль не тот» и «сети не видно» решает всё. Событие эту разницу
-         * знает: reason. */
+         * ПРИЧИНУ ПЕЧАТАЕМ, И С ПЕРВОГО РАЗА. Раньше здесь считались попытки и
+         * каждая десятая сообщала «connect failed» — то есть первое слово от
+         * платы появлялось секунд через десять, и было оно бессодержательным.
+         * Плата стоит внутри машины, журнал по кабелю — единственный способ
+         * понять, почему её нет в сети, и разница между «пароль не тот» и
+         * «сети не видно» решает всё. Событие эту разницу знает: reason. */
         wifi_event_sta_disconnected_t *d = (wifi_event_sta_disconnected_t *)data;
         int why = d ? d->reason : 0;
 
@@ -156,15 +168,16 @@ static void on_event(void *arg, esp_event_base_t base, int32_t id, void *data)
 
 /* ПОДНЯТЬ РАДИО — отдельно от подключения, и это не вкусовщина.
  *
- * Плата, которую попросили забыть сеть, подключаться не должна — ей сразу в
- * настройку, — но радио ей всё равно нужно. Без него первое же обращение к
- * радио возвращает «неверное состояние», плата печатает «cannot start setup
- * mode» и замирает: ни в сети, ни своей точки.
+ * Раньше всё делал wifi_start: и заводил стек, и подключался. Но плата,
+ * которую попросили забыть сеть, подключаться не должна — ей сразу в
+ * настройку, — и радио оставалось неподнятым вовсе. Первое же обращение к нему
+ * возвращало «неверное состояние», плата печатала «cannot start setup mode» и
+ * замирала: ни в сети, ни своей точки. Проверено на живой плате, дважды.
  *
  * ОБА интерфейса заводятся здесь, до запуска радио. Создать интерфейс точки
  * потом, когда станция уже работает, нельзя: esp_netif_create_default_wifi_ap
  * внутри себя проверяет состояние и валит всё приложение через
- * ESP_ERROR_CHECK — плата уходит в вечную перезагрузку. Лишний интерфейс,
+ * ESP_ERROR_CHECK — плата уходила в вечную перезагрузку. Лишний интерфейс,
  * пока мы в сети, не стоит ничего. */
 static int wifi_up(void)
 {
@@ -239,13 +252,13 @@ int wifi_start(const char *ssid, const char *pass, uint32_t timeout_ms,
 
     /* Сон радио выключается ПОСЛЕ esp_wifi_start, и порядок здесь решает всё.
      *
-     * Старт ставит режим по настройке сборки, а она по умолчанию
-     * WIFI_PS_MIN_MODEM, так что вызов перед стартом не действует: по коду сна
-     * нет, а на деле станция просыпается раз в три маяка. В журнале это видно
-     * строкой драйвера «li: 3, scale listen interval ... to 307200 us», а
+     * Стоял вызов перед стартом — и не работал: старт ставит режим по
+     * настройке сборки, а она по умолчанию WIFI_PS_MIN_MODEM. По коду выходило,
+     * что сна нет, на деле станция просыпалась раз в три маяка. В журнале это
+     * видно строкой драйвера «li: 3, scale listen interval ... to 307200 us», а
      * снаружи — пингом, который вместо миллисекунд даёт 300, 460, 990: ровно
-     * кратные тому же интервалу. Обход каталогов от этого распухает на
-     * порядок, и выглядит это как слабый сигнал.
+     * кратные тому же интервалу. Обход каталогов от этого распухал на порядок,
+     * и я успел списать это на слабый сигнал.
      *
      * Экономить тут не на чем: плата питается от машины, а сервер обязан
      * отвечать сразу. */
@@ -263,10 +276,12 @@ int wifi_start(const char *ssid, const char *pass, uint32_t timeout_ms,
        радио на пару секунд, и сервер всё это время всё равно отвечал бы, а вот
        засунь мы это в его виток — морда замирала бы на ровном месте. */
     scan_lock = xSemaphoreCreateMutex();
-    if (scan_lock) xTaskCreate(roamer, "roam", 3072, NULL, 3, NULL);
+    /* 3584: обзор, ping и журнал в одной задаче (roam и linkguard по 3072
+       жили раздельно) */
+    xTaskCreate(net_watch, "netwatch", 3584, NULL, 3, NULL);
 
-    /* Сказать, что вышло НА САМОМ ДЕЛЕ, а не что мы просили: заявленный в
-     * коде режим и действующий могут разойтись (см. выше). */
+    /* Сказать, что вышло НА САМОМ ДЕЛЕ, а не что мы просили. Именно эта разница
+     * и стоила разбирательства: заявленного в коде режима не было. */
     {
         wifi_ps_type_t ps = WIFI_PS_NONE;
         wifi_ap_record_t ap;
@@ -294,12 +309,12 @@ int wifi_rssi(void)
 /* Как ЗОВЁТСЯ наша сеть — та, в которой плата сейчас, а не та, что знал
  * сборщик.
  *
- * Фильтровать обзор и поиск точки получше по CONFIG_COMBO_WIFI_SSID нельзя:
- * у платы, настроенной через морду, сеть другая, а у собранной без зашитой
- * сети имя это ПУСТОЕ. Тогда обзор отвечал бы «no access point with this name
- * is in range», сидя в работающей сети, а сторож эфира не находил бы ни одной
- * точки и не мог перейти никуда. Второе не видно вовсе, пока не приглядишься,
- * — и это хуже первого.
+ * Раньше и обзор, и поиск точки получше фильтровали по CONFIG_COMBO_WIFI_SSID.
+ * Пока сеть задавалась при сборке, это совпадало; стоило настроить плату через
+ * морду — и совпадать перестало. У платы, собранной без зашитой сети, имя это
+ * ПУСТОЕ: обзор отвечал «no access point with this name is in range», сидя в
+ * работающей сети, а сторож эфира не находил ни одной точки и не мог перейти
+ * никуда. Второе не видно вовсе, пока не приглядишься, — и это хуже первого.
  *
  * Спрашиваем у драйвера: он знает, с кем связан. Пусто — значит связи нет, и
  * тогда искать по имени нечего. */
@@ -315,9 +330,15 @@ static const char *our_ssid(char *buf, size_t max)
 
 /* Взять список точек с нашим именем сети. Возвращает сколько нашлось или -1.
    Радио на это время занято; звать только под scan_lock. */
-static int look(wifi_ap_record_t *found, uint16_t max)
+/* Итог обзора — один на всех (17.11.2026: было три статических массива,
+ * 5 КБ), под scan_lock: радио одно, и обзоры всё равно идут по очереди. */
+#define SCAN_MAX 24
+static wifi_ap_record_t scan_found[SCAN_MAX];
+
+static int look(void)
 {
     wifi_scan_config_t sc = { 0 };
+    uint16_t max = SCAN_MAX;
     char name[33];
 
     /* Имени нет — ищем всё подряд: пусть лучше человек увидит весь эфир, чем
@@ -325,7 +346,7 @@ static int look(wifi_ap_record_t *found, uint16_t max)
     our_ssid(name, sizeof name);
     sc.ssid = name[0] ? (uint8_t *)name : NULL;
     if (esp_wifi_scan_start(&sc, true) != ESP_OK) return -1;
-    if (esp_wifi_scan_get_ap_records(&max, found) != ESP_OK) return -1;
+    if (esp_wifi_scan_get_ap_records(&max, scan_found) != ESP_OK) return -1;
     return (int)max;
 }
 
@@ -333,44 +354,145 @@ static int look(wifi_ap_record_t *found, uint16_t max)
  *
  * Проверка сигнала бесплатна, а вот обзор занимает радио на пару секунд, и
  * делать его при хорошей связи значило бы мешать работе ради ничего. */
-static void roamer(void *arg)
+/* --------------------------------------------------------------- сторож связи
+ *
+ * ПЛАТА ПРОПАДАЛА ИЗ СЕТИ И НЕ ВОЗВРАЩАЛАСЬ (03.11.2026): больше десяти минут
+ * без ответа на ping, вернула её только перезагрузка руками. Разрыв связи
+ * обработчик выше чинит сам, паника перезагружает — значит, драйвер считал,
+ * что связь есть, а её не было. Сторож раз в 30 с шлёт ping шлюзу; после
+ * GUARD_KICK неудач подряд рвёт связь (пусть драйвер соберёт её заново), после
+ * GUARD_BOOT — перезагружает плату (причина остаётся в журнале прошлой
+ * загрузки). Работает, только если шлюз хоть раз ответил: роутер, который
+ * ping не пропускает, иначе перезагружал бы плату каждые пять минут. */
+#define GUARD_KICK     4     /* две минуты */
+#define GUARD_BOOT     10    /* пять минут */
+
+/* PING БЕЗ ЗАДАЧИ (17.11.2026). esp_ping заводит свою задачу на каждый сеанс:
+ * раз в 30 с 4 КБ стека из кучи. При нехватке кучи она не создавалась
+ * («create ping task failed» каждые 30 с), а с умолчательными 2,5 КБ стека
+ * переполнялась, когда ESP-IDF печатал из неё «send error» (плата №1). Здесь
+ * то же эхо ICMP через сырой сокет lwIP прямо в задаче сторожа. */
+#define PING_ID 0xC0B0
+
+static int ping_once(int s, uint32_t gw, uint16_t seq)
 {
-    static wifi_ap_record_t found[16];
+    struct {
+        struct icmp_echo_hdr h;
+        uint8_t pad[24];
+    } q;
+    uint8_t in[96];
+    struct sockaddr_in to = { .sin_family = AF_INET, .sin_addr.s_addr = gw };
+    int64_t until = esp_timer_get_time() + 1000000;    /* ответ — за секунду */
+
+    memset(&q, 0, sizeof q);
+    ICMPH_TYPE_SET(&q.h, ICMP_ECHO);
+    q.h.id = PP_HTONS(PING_ID);
+    q.h.seqno = lwip_htons(seq);
+    q.h.chksum = inet_chksum(&q, sizeof q);
+    if (sendto(s, &q, sizeof q, 0, (struct sockaddr *)&to, sizeof to) < 0) return 0;
+
+    while (esp_timer_get_time() < until) {
+        struct sockaddr_in from;
+        socklen_t fl = sizeof from;
+        int n = recvfrom(s, in, sizeof in, 0, (struct sockaddr *)&from, &fl);
+        const struct ip_hdr *ip = (const struct ip_hdr *)in;
+        const struct icmp_echo_hdr *r;
+
+        if (n <= 0) return 0;                       /* SO_RCVTIMEO */
+        if (n < (int)sizeof *ip || n < IPH_HL_BYTES(ip) + (int)sizeof *r) continue;
+        r = (const struct icmp_echo_hdr *)(in + IPH_HL_BYTES(ip));
+        if (from.sin_addr.s_addr == gw && ICMPH_TYPE(r) == ICMP_ER &&
+            r->id == PP_HTONS(PING_ID) && r->seqno == lwip_htons(seq))
+            return 1;
+    }
+    return 0;
+}
+
+/* Ответил ли шлюз хоть на один из трёх запросов. -1 — шлюза не знаем, -2 —
+ * спросить не вышло (нет сокета: это нехватка гнёзд или кучи, а не молчание
+ * шлюза; 16.11.2026 под музыкой PCM так копились ложные промахи). */
+static int gateway_alive(void)
+{
+    static uint16_t seq;
+    esp_netif_t *sta = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+    esp_netif_ip_info_t ip;
+    struct timeval tv = { 1, 0 };
+    int s, i, ok = 0;
+
+    if (!sta || esp_netif_get_ip_info(sta, &ip) != ESP_OK || !ip.gw.addr) return -1;
+    s = socket(AF_INET, SOCK_RAW, IPPROTO_ICMP);
+    if (s < 0) return -2;
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    for (i = 0; i < 3 && !ok; i++) {
+        ok = ping_once(s, ip.gw.addr, ++seq);
+        if (!ok && i < 2) vTaskDelay(pdMS_TO_TICKS(500));
+    }
+    close(s);
+    return ok;
+}
+
+/* Шаг сторожа связи, раз в полминуты. */
+static void guard_step(void)
+{
+    static int ever, fails;
+    int r;
+
+    if (setup_on) return;
+    r = gateway_alive();
+    if (r < 0) return;                  /* не проверили — не считаем */
+    if (r > 0) {
+        if (fails) ESP_LOGI(TAG, "gateway answers again after %d misses", fails);
+        ever = 1; fails = 0;
+        return;
+    }
+    if (!ever) return;
+    fails++;
+    ESP_LOGW(TAG, "gateway silent (%d), rssi %d", fails, wifi_rssi());
+    if (fails == GUARD_KICK) {
+        ESP_LOGW(TAG, "link looks dead: reconnecting");
+        esp_wifi_disconnect();          /* обработчик разрыва подключит заново */
+    }
+    if (fails >= GUARD_BOOT) {
+        ESP_LOGE(TAG, "link dead for %d s: restarting", fails * ROAM_CHECK_S);
+        crashlog_mark("link watchdog: gateway silent 5 min");
+        vTaskDelay(pdMS_TO_TICKS(200));
+        esp_restart();
+    }
+}
+
+/* Шаг поиска точки получше, раз в полминуты. */
+static void roam_step(void)
+{
     /* Так, чтобы первый же случай считался «давно не переходили»: секунд с
        прошлого перехода выходит заведомо больше паузы. */
-    int64_t last_roam = -(int64_t)ROAM_PAUSE_S * 2000000;
+    static int64_t last_roam = -(int64_t)ROAM_PAUSE_S * 2000000;
+    wifi_ap_record_t cur, best_ap;
+    int n, i, best = -1;
+    /* Переводит ли нас сеть сама. От этого зависят и пороги, и то, каким
+       путём переходить: мягкий переход дёшев, и терпеть плохую точку ради
+       него незачем. */
+    int soft = net_moves_us();
 
-    (void)arg;
-    for (;;) {
-        wifi_ap_record_t cur;
-        int n, i, best = -1;
-        /* Переводит ли нас сеть сама. От этого зависят и пороги, и то, каким
-           путём переходить: мягкий переход дёшев, и терпеть плохую точку ради
-           него незачем. */
-        int soft = net_moves_us();
-
-        vTaskDelay(pdMS_TO_TICKS(ROAM_CHECK_S * 1000));
-
-        if (esp_wifi_sta_get_ap_info(&cur) != ESP_OK) continue;
+    {
+        if (esp_wifi_sta_get_ap_info(&cur) != ESP_OK) return;
         /* Сигнал стоит ничего, обзор — пару секунд занятого радио. Поэтому
            сперва дешёвая проверка, и только потом дорогая. */
-        if (cur.rssi >= (soft ? ROAM_POOR_SOFT : ROAM_POOR)) continue;
-        if (xSemaphoreTake(scan_lock, 0) != pdTRUE) continue;
+        if (cur.rssi >= (soft ? ROAM_POOR_SOFT : ROAM_POOR)) return;
+        if (xSemaphoreTake(scan_lock, 0) != pdTRUE) return;
 
-        n = look(found, sizeof found / sizeof found[0]);
-        xSemaphoreGive(scan_lock);
-        if (n <= 0) continue;
-
+        n = look();
         for (i = 0; i < n; i++)
-            if (best < 0 || found[i].rssi > found[best].rssi) best = i;
-        if (best < 0) continue;
-        if (!roam_decide(cur.rssi, found[best].rssi,
-                         !memcmp(found[best].bssid, cur.bssid, 6),
+            if (best < 0 || scan_found[i].rssi > scan_found[best].rssi) best = i;
+        if (best >= 0) best_ap = scan_found[best];
+        xSemaphoreGive(scan_lock);
+        if (best < 0) return;
+        if (!roam_decide(cur.rssi, best_ap.rssi,
+                         !memcmp(best_ap.bssid, cur.bssid, 6),
                          (esp_timer_get_time() - last_roam) / 1000000, soft))
-            continue;
+            return;
 
         ESP_LOGW(TAG, "moving to a stronger AP: %d dBm here, %d dBm there",
-                 cur.rssi, found[best].rssi);
+                 cur.rssi, best_ap.rssi);
         last_roam = esp_timer_get_time();
 
         /* СНАЧАЛА ПРОСИМ СЕТЬ. Она знает про эфир больше нашего, а главное —
@@ -395,7 +517,7 @@ static void roamer(void *arg)
                 }
                 if (i < BTM_WAIT_S) {
                     ESP_LOGI(TAG, "the network moved us");
-                    continue;
+                    return;
                 }
                 ESP_LOGW(TAG, "the network did not move us; doing it ourselves");
             }
@@ -409,12 +531,23 @@ static void roamer(void *arg)
     }
 }
 
+/* Сторож связи и поиск точки получше — одна задача (17.11.2026): обе спали по
+ * 30 с, и вторая держала в куче ещё 3 КБ стека. */
+static void net_watch(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        vTaskDelay(pdMS_TO_TICKS(ROAM_CHECK_S * 1000));
+        guard_step();
+        if (scan_lock) roam_step();
+    }
+}
+
 int wifi_survey_text(char *out, size_t max)
 {
     /* Обзор идёт по всем каналам и занимает пару секунд, а сервер на это время
        занят: он однопоточный, и другие запросы подождут. Для ручной команды это
        честная цена, и потому обзор НЕ делается сам собой при загрузке морды. */
-    static wifi_ap_record_t found[16];
     wifi_ap_record_t cur;
     size_t at = 0;
     int n, i;
@@ -423,25 +556,30 @@ int wifi_survey_text(char *out, size_t max)
        кончится само, а висеть в ответе на запрос морды нельзя. */
     if (!scan_lock || xSemaphoreTake(scan_lock, pdMS_TO_TICKS(5000)) != pdTRUE)
         return snprintf(out, max, "the radio is busy, try again\n");
-    n = look(found, sizeof found / sizeof found[0]);
-    xSemaphoreGive(scan_lock);
-    if (n < 0) return snprintf(out, max, "scan failed\n");
+    n = look();
+    if (n < 0) {
+        xSemaphoreGive(scan_lock);
+        return snprintf(out, max, "scan failed\n");
+    }
 
     if (esp_wifi_sta_get_ap_info(&cur) != ESP_OK) memset(&cur, 0, sizeof cur);
 
+    /* под замком: scan_found общий для всех обзоров */
     for (i = 0; i < n && at + 64 < max; i++) {
-        int here = !memcmp(found[i].bssid, cur.bssid, 6);
+        const wifi_ap_record_t *f = &scan_found[i];
+        int here = !memcmp(f->bssid, cur.bssid, 6);
         at += (size_t)snprintf(out + at, max - at,
                    "%s %02x:%02x:%02x:%02x:%02x:%02x  channel %2d  %4d dBm%s\n",
                    here ? "->" : "  ",
-                   found[i].bssid[0], found[i].bssid[1], found[i].bssid[2],
-                   found[i].bssid[3], found[i].bssid[4], found[i].bssid[5],
-                   found[i].primary, found[i].rssi, here ? "  (connected)" : "");
+                   f->bssid[0], f->bssid[1], f->bssid[2],
+                   f->bssid[3], f->bssid[4], f->bssid[5],
+                   f->primary, f->rssi, here ? "  (connected)" : "");
     }
+    xSemaphoreGive(scan_lock);
     /* Пусто бывает по двум разным причинам, и путать их нельзя: либо сети с
        таким именем в эфире нет, либо мы вообще ни к кому не подключены и имя
-       спрашивать не у кого. Один ответ на оба случая в сети, где плата
-       преспокойно работает, читался бы как поломка. */
+       спрашивать не у кого. Прежний ответ был один на оба случая и в сети,
+       где плата преспокойно работает, читался как поломка. */
     if (!n) {
         char name[33];
         our_ssid(name, sizeof name);
@@ -463,8 +601,11 @@ int wifi_survey_text(char *out, size_t max)
 
 void wifi_survey(void)
 {
-    static char text[1024];
-    if (wifi_survey_text(text, sizeof text) > 0) printf("%s", text);
+    /* консольная команда: буфер на время вызова, а не статикой навсегда */
+    char *text = malloc(1024);
+    if (!text) { printf("out of memory\n"); return; }
+    if (wifi_survey_text(text, 1024) > 0) printf("%s", text);
+    free(text);
 }
 
 /* ------------------------------------------------------------ настройка */
@@ -479,8 +620,8 @@ int wifi_setup_start(char *name, size_t max)
     uint8_t mac[6] = { 0 };
 
     /* MAC берём из efuse, а не у драйвера: до esp_wifi_start драйвер отдаёт
-       нули, и точка называлась бы «combolite-0000». В efuse он есть всегда,
-       ещё до подъёма радио. */
+       нули, и точка называлась «combolite-0000» — проверено на живой плате.
+       В efuse он есть всегда, ещё до подъёма радио. */
     esp_read_mac(mac, ESP_MAC_WIFI_STA);
     snprintf(name, max, "combolite-%02x%02x", mac[4], mac[5]);
 
@@ -526,33 +667,33 @@ int wifi_networks(combo_net_t *out, int max)
 {
     /* Режим APSTA: станция ищет сети, пока точка раздаёт свою. Иначе человеку
        пришлось бы выбирать сеть вслепую, набирая имя руками. */
-    static wifi_ap_record_t found[24];
     wifi_scan_config_t sc = { 0 };
-    uint16_t n = sizeof found / sizeof found[0];
+    uint16_t n = SCAN_MAX;
     int i, k = 0;
 
     if (!scan_lock) scan_lock = xSemaphoreCreateMutex();
     if (!scan_lock || xSemaphoreTake(scan_lock, pdMS_TO_TICKS(8000)) != pdTRUE)
         return -1;
     if (esp_wifi_scan_start(&sc, true) != ESP_OK ||
-        esp_wifi_scan_get_ap_records(&n, found) != ESP_OK) {
+        esp_wifi_scan_get_ap_records(&n, scan_found) != ESP_OK) {
         xSemaphoreGive(scan_lock);
         return -1;
     }
-    xSemaphoreGive(scan_lock);
 
     for (i = 0; i < (int)n && k < max; i++) {
+        const wifi_ap_record_t *f = &scan_found[i];
         int j, seen = 0;
-        if (!found[i].ssid[0]) continue;          /* скрытые пропускаем: выбрать их нельзя */
+        if (!f->ssid[0]) continue;          /* скрытые пропускаем: выбрать их нельзя */
         /* Одна сеть на нескольких точках даёт одно имя несколько раз — человеку
            нужен список сетей, а не точек. */
         for (j = 0; j < k; j++)
-            if (!strcmp(out[j].ssid, (char *)found[i].ssid)) { seen = 1; break; }
+            if (!strcmp(out[j].ssid, (const char *)f->ssid)) { seen = 1; break; }
         if (seen) continue;
-        snprintf(out[k].ssid, sizeof out[k].ssid, "%s", (char *)found[i].ssid);
-        out[k].rssi = found[i].rssi;
-        out[k].secure = found[i].authmode != WIFI_AUTH_OPEN;
+        snprintf(out[k].ssid, sizeof out[k].ssid, "%s", (const char *)f->ssid);
+        out[k].rssi = f->rssi;
+        out[k].secure = f->authmode != WIFI_AUTH_OPEN;
         k++;
     }
+    xSemaphoreGive(scan_lock);
     return k;
 }

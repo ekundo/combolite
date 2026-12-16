@@ -77,6 +77,18 @@ int espsec_load(char *out, size_t max)
     return 0;
 }
 
+int espsec_set(const char *hex32)
+{
+    size_t i;
+    if (sizeof CONFIG_COMBO_SECRET > 1) return -1;          /* им распоряжается хозяин сборки */
+    for (i = 0; i < BITS * 2; i++) {
+        char c = hex32[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return -1;
+    }
+    if (hex32[BITS * 2]) return -1;
+    return store(hex32);
+}
+
 /* Обзор эфира. Живёт рядом с командой секрета не по смыслу, а потому что
    консоль поднимается здесь: регистрировать команду можно только после того,
    как она создана. */

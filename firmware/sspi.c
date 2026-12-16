@@ -1,4 +1,4 @@
-/* Прошивка флеша ПЛИС по SSPI, см. sspi.h. Команды -- FPGA-TN-02155, табл. 9.3. */
+/* Прошивка флеша ПЛИС по SSPI, см. sspi.h. Команды — FPGA-TN-02155, табл. 9.3. */
 
 #include "sspi.h"
 
@@ -12,8 +12,8 @@
 #define ST_BUSY     (1u << 12)
 #define ST_FAIL     (1u << 13)
 
-#define ERASE_MS    60000u   /* стирание флеша 7000 -- секунды; ждём с запасом */
-#define PAGE_MS     20u      /* страница -- около 200 мкс */
+#define ERASE_MS    60000u   /* стирание флеша 7000 — секунды; ждём с запасом */
+#define PAGE_MS     20u      /* страница — около 200 мкс */
 #define REFRESH_MS  5000u
 
 static void cmd4(const sspi_io *io, uint8_t op, uint8_t a, uint8_t b, uint8_t c)
@@ -145,7 +145,7 @@ int sspi_program(const sspi_io *io, const sspi_image *img, int flags, sspi_repor
 
     /* 7. Сверка постранично: адрес задаём явно (0xB4), читаем одну страницу
      *    (0x73, счёт 1). Многостраничное чтение у MachXO2 повторяет первую
-     *    страницу и вставляет пустые байты (TN, рис. 9.8) -- не связываемся. */
+     *    страницу и вставляет пустые байты (TN, рис. 9.8) — не связываемся. */
     if (!(flags & SSPI_NOVERIFY)) {
         t = io->ms(io->ctx);
         for (i = 0; i < img->rows; i++) {
@@ -167,7 +167,7 @@ int sspi_program(const sspi_io *io, const sspi_image *img, int flags, sspi_repor
 
     disable(io);
 
-    /* 9. Перезагрузка из флеша -- как PROGRAMN. Машина при этом тоже
+    /* 9. Перезагрузка из флеша — как PROGRAMN. Машина при этом тоже
      *    перезагрузится: новая ПЛИС с включения держит ВВОД (autostart.v). */
     if (flags & SSPI_REFRESH) {
         static const uint8_t r[3] = { 0x79, 0, 0 };

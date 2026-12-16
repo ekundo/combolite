@@ -1,4 +1,4 @@
-/* Список BBS из Telnet BBS Guide. Описание -- bbslist.h. */
+/* Список BBS из Telnet BBS Guide. Описание — bbslist.h. */
 
 #include "bbslist.h"
 #include "inflate.h"
@@ -30,8 +30,8 @@ const char *bbs_error(void) { return err; }
 const char *bbs_issue(void) { return issue; }
 
 /* ---------------------------------------------------------- HTTP */
-/* GET по HTTP/1.0 (без chunked), тело -- кусками в body(); body вернул не 0 --
- * хватит. 0 -- ответ 200 и тело прочитано (или остановлено), -1 -- нет. */
+/* GET по HTTP/1.0 (без chunked), тело — кусками в body(); body вернул не 0 —
+ * хватит. 0 — ответ 200 и тело прочитано (или остановлено), -1 — нет. */
 static int http_get(const char *path, int (*body)(const uint8_t *p, int n, void *arg), void *arg)
 {
     struct addrinfo hints, *ai = 0;
@@ -161,7 +161,7 @@ static int zip_body(const uint8_t *p, int n, void *arg)
 }
 
 /* ---------------------------------------------------------- разбор CSV */
-/* Строка CSV -> поля (на месте, кавычки и "" -- по правилам). */
+/* Строка CSV -> поля (на месте, кавычки и "" — по правилам). */
 static int csv_fields(char *s, char **f, int max)
 {
     int n = 0;
@@ -198,7 +198,7 @@ static char *trim(char *s)
 
 typedef struct {
     char line[512];
-    int  ln, row;                       /* row 0 -- заголовок */
+    int  ln, row;                       /* row 0 — заголовок */
     int  num;
     int (*each)(const bbs_t *b, void *arg);
     void *arg;
@@ -221,7 +221,7 @@ static int walk_put(uint8_t c, void *arg)
     if (n < 10) return 0;
     b.host = trim(f[3]);
     b.port = atoi(trim(f[4]));
-    if (!*b.host) return 0;             /* без telnet -- не набрать */
+    if (!*b.host) return 0;             /* без telnet — не набрать */
     if (b.port <= 0 || b.port > 65535) b.port = 23;
     b.num = ++w->num;
     b.name = trim(f[0]);

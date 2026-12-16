@@ -1,4 +1,4 @@
-/* Образ частями в память и прошивка по SSPI, см. fpga.h. */
+/* Образ частями в память и прошивка по JTAG или SSPI, см. fpga.h. */
 
 #include "fpga.h"
 #include "board.h"
@@ -12,7 +12,7 @@
 #include "nvs.h"
 #endif
 
-#define BLK       4096
+#define BLK       1024                         /* кусками по 1 КБ: куча после FAT и Wi-Fi дробная (rev4-fb, 07.11.2026) */
 #define MAX_ROWS  0x3FFFu                       /* 14 разрядов адреса страницы */
 #define MAX_BYTES (FPGA_HDR + MAX_ROWS * SSPI_ROW)
 #define NBLK      ((MAX_BYTES + BLK - 1) / BLK)
@@ -34,7 +34,7 @@ static uint32_t le32(const uint8_t *p)
     return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
 }
 
-/* Байты образа с позиции pos: страница может лечь на стык блоков -- заголовок
+/* Байты образа с позиции pos: страница может лечь на стык блоков — заголовок
  * в 40 байт сдвигает их с границы. */
 static void read_at(uint32_t pos, uint8_t *out, size_t n)
 {
@@ -149,7 +149,7 @@ static void sha_save(const uint8_t sha[32])
 
 #else
 
-/* Без ESP-IDF -- в памяти, как настройки платы (board.c). */
+/* На маке — в памяти, как настройки платы (board.c). */
 static uint8_t saved_sha[32];
 static int     have_sha;
 
@@ -172,12 +172,16 @@ int fpga_flashed(uint8_t sha[32]) { return sha_load(sha); }
 
 int fpga_can_flash(void)
 {
-    const sspi_io *io = fpga_io_claim();
+    const jtag_prog_io *jp = fpga_jtag_claim();
+    const sspi_io *io;
+
+    if (jp) { fpga_jtag_release(); return 1; }
+    io = fpga_io_claim();
     if (io) fpga_io_release();
     return io != 0;
 }
 
-/* sha256 всего образа, как он пришёл: тот же, что указан в манифесте. */
+/* sha256 всего образа, как он пришёл: так же его считает sign.py. */
 static void image_sha(uint8_t out[32])
 {
     sha256_t c;
@@ -208,12 +212,22 @@ int fpga_flash(int flags, sspi_report *rep, const char **msg)
     }
     if (crc != crc_want) { drop(); *msg = "image CRC mismatch, upload it again"; return SSPI_E_IMAGE; }
 
-    if (!(io = fpga_io_claim())) { *msg = sspi_strerror(SSPI_E_NOHW); return SSPI_E_NOHW; }
-    rc = sspi_program(io, &img, flags, rep);
-    fpga_io_release();
+    {
+        /* JTAG — если есть (rev5): он же пишет строку настроек чистой ПЛИС */
+        const jtag_prog_io *jp = fpga_jtag_claim();
+        if (jp) {
+            rc = jtag_program(jp, &img, flags, rep);
+            fpga_jtag_release();
+        }
+        else if ((io = fpga_io_claim()) != 0) {
+            rc = sspi_program(io, &img, flags, rep);
+            fpga_io_release();
+        }
+        else { *msg = sspi_strerror(SSPI_E_NOHW); return SSPI_E_NOHW; }
+    }
     *msg = sspi_strerror(rc);
-    /* Удачно -- образ больше не нужен, а ПЛИС после перезагрузки опять с
-     * умолчательными настройками. Отказ -- образ остаётся для повтора. */
+    /* Удачно — образ больше не нужен, а ПЛИС после перезагрузки опять с
+     * умолчательными настройками. Отказ — образ остаётся для повтора. */
     if (rc == SSPI_OK) {
         uint8_t sha[32];
         image_sha(sha);
@@ -226,19 +240,21 @@ int fpga_flash(int flags, sspi_report *rep, const char **msg)
 
 int fpga_json(char *out, int max)
 {
-    const sspi_io *io = fpga_io_claim();
+    const jtag_prog_io *jp = fpga_jtag_claim();
+    const sspi_io *io = 0;
     uint32_t id = 0, st = 0;
     uint8_t sha[32];
     char hex[65] = "";
     int n, i;
 
-    if (io) { id = sspi_idcode(io); st = sspi_status(io); fpga_io_release(); }
+    if (jp) { id = jtag_idcode(jp->jtag); st = jtag_prog_status(jp); fpga_jtag_release(); }
+    else if ((io = fpga_io_claim()) != 0) { id = sspi_idcode(io); st = sspi_status(io); fpga_io_release(); }
     if (sha_load(sha) == 0)
         for (i = 0; i < 32; i++) snprintf(hex + 2 * i, 3, "%02x", sha[i]);
     n = snprintf(out, (size_t)max,
-                 "{\"sspi\":%s,\"idcode\":\"0x%08x\",\"status\":\"0x%08x\",\"done\":%s,"
+                 "{\"sspi\":%s,\"jtag\":%s,\"idcode\":\"0x%08x\",\"status\":\"0x%08x\",\"done\":%s,"
                  "\"upload\":{\"have\":%u,\"total\":%u},\"flashed\":\"%s\"",
-                 io ? "true" : "false", (unsigned)id, (unsigned)st,
+                 io ? "true" : "false", jp ? "true" : "false", (unsigned)id, (unsigned)st,
                  (st & (1u << 8)) ? "true" : "false", (unsigned)have, (unsigned)total, hex);
     if (n < 0 || n >= max) return n;
     n += fpga_io_extra(out + n, max - n);

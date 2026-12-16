@@ -1,5 +1,5 @@
-/* USB-мышь в розетке платы -> ПЛИС -> порт D4h машины (fpga/hdl/mouse.v).
- * Хост USB ESP32-S3, mouse_esp.c. */
+/* USB-мышь в розетке платы -> ПЛИС -> порт D4h машины (hdl/mouse.v).
+ * Только ESP32-S3 (rev4), mouse_esp.c. */
 #ifndef COMBO_MOUSE_H
 #define COMBO_MOUSE_H
 

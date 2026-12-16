@@ -3,15 +3,17 @@
 
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/types.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
-/* Буферы статические, а не на стеке: три по два килобайта больше стека задачи
- * на ESP32, а переполнение там не падает громко, а портит соседей. Соединение в
- * каждый момент одно. */
-static uint8_t tms_buf[XVC_MAX], tdi_buf[XVC_MAX], tdo_buf[XVC_MAX];
+/* Буферы — не на стеке: три по два килобайта больше стека задачи на ESP32, а
+ * переполнение там не падает громко, а портит соседей. И не статикой
+ * (17.11.2026): 6 КБ внутренней памяти лежали всегда, а сеанс XVC — редкость,
+ * прошивка ПЛИС. Берутся из кучи на сеанс; соединение в каждый момент одно —
+ * jtag_esp.c это стережёт. */
 
 static int rd_all(int fd, void *p, size_t n)
 {
@@ -48,6 +50,12 @@ int xvc_session(int fd, const jtag_io *io, long *shifts)
     char cmd[8];
     long n_shift = 0;
     int rc = -1;
+    uint8_t *tms_buf = malloc(3 * XVC_MAX), *tdi_buf, *tdo_buf;
+
+    if (shifts) *shifts = 0;
+    if (!tms_buf) return -1;
+    tdi_buf = tms_buf + XVC_MAX;
+    tdo_buf = tdi_buf + XVC_MAX;
 
     for (;;) {
         /* Первые два байта различают все три команды, но имя дочитываем
@@ -65,7 +73,7 @@ int xvc_session(int fd, const jtag_io *io, long *shifts)
             uint8_t per[4];
             if (rd_all(fd, cmd, 5) < 0 || memcmp(cmd, "ttck:", 5)) break;
             if (rd_all(fd, per, 4) < 0) break;
-            /* Частоту задаёт jtag_speed(), а не клиент: проводам JTAG
+            /* Частоту задаёт jtag_speed(), а не клиент: навесным проводам
              * быстрее не надо. Ответ тем же числом по протоколу значит
              * «принято», и клиент не спорит. */
             if (wr_all(fd, per, 4) < 0) break;
@@ -94,6 +102,7 @@ int xvc_session(int fd, const jtag_io *io, long *shifts)
         }
         else break;                         /* неизвестная команда */
     }
+    free(tms_buf);
     if (shifts) *shifts = n_shift;
     return rc;
 }

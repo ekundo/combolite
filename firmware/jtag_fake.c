@@ -1,11 +1,18 @@
-/* Заглушка JTAG: у модуля ESP32-S3 на плате нет проводов к JTAG ПЛИС
- * (выводы 26..32 заняты флешем модуля), а ПЛИС прошивается по SSPI (sspi.h).
+/* Заглушка JTAG для сборок на маке.
  *
- * Здесь честный отказ вместо выдумывания правдоподобного ответа: «всё хорошо»
- * там, где железа нет, выглядело бы исправностью.
+ * Автомат TAP переносим и проверяется стендом `test_jtag`, а вот ноги есть
+ * только у платы. Здесь честный отказ вместо выдумывания правдоподобного
+ * ответа: стенд, который отдаёт «всё хорошо» там, где железа нет, уже однажды
+ * стоил шести багов подряд (`tools/ui_harness.mjs`, разбор в `doc/ESP.md`).
  */
+#ifdef ESP_PLATFORM
+#include "sdkconfig.h"
+#endif
+/* rev5: JTAG к ПЛИС настоящий — jtag_esp.c (doc/NEXT.md, 14). */
+#if !defined(CONFIG_COMBO_REV5)
 #include "jtag.h"
 #include "xvc.h"
+#include "fpga.h"
 
 int jtag_probe(uint32_t *id)
 {
@@ -54,3 +61,9 @@ int jtag_xvc_open(uint32_t peer, int secs)
     (void)peer; (void)secs;
     return JTAG_ENOHW;
 }
+
+/* JTAG к ПЛИС нет: прошивка — по SSPI (rev4) или никак (сервер на маке). */
+const jtag_prog_io *fpga_jtag_claim(void) { return 0; }
+void                fpga_jtag_release(void) { }
+
+#endif

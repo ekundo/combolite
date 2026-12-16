@@ -1,7 +1,7 @@
 /* Точка входа на плате.
  *
- * Порядок важен: сперва шина -- ровно настолько, чтобы отпустить машину,
- * которую ПЛИС держит ВВОДОМ с включения (early_drive_reset), -- потом сеть,
+ * Порядок важен: сперва шина — ровно настолько, чтобы отпустить машину,
+ * которую ПЛИС держит ВВОДОМ с включения (early_drive_reset), — потом сеть,
  * потом всё остальное. Если привода нет или он не отвечает, лучше это увидеть
  * в журнале по WiFi, чем гадать у молчащей платы.
  */
@@ -15,18 +15,27 @@
 #include "vchan.h"
 #include "modem.h"
 #include "eslog.h"
+#include "crashlog.h"
 #include "netcfg.h"
 #include "ota.h"
 #include "update.h"
 #include "wifi.h"
+#include "hdd_esp.h"     /* rev5: SD-карта, винт и квазидиск из образов */
+#include "soft.h"        /* программы «Вектора» в прошивке, /api/soft */
+#include "blepad_esp.h"  /* rev5: Bluetooth-геймпад (CONFIG_COMBO_BLE_PAD) */
 
 #include "esp_log.h"
 #include "esp_system.h"
+#include "esp_heap_caps.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "esp_timer.h"
 #include "esp_spiffs.h"
 #include "espsec.h"
 
 #include "esp_random.h"
 #include "nvs_flash.h"
+#include "nvs.h"
 
 #include <stdio.h>
 
@@ -35,7 +44,8 @@ static const char *TAG = "combo";
 /* Булев Kconfig, выставленный в n, макроса НЕ определяет вовсе — не в ноль, а в
  * ничего. Поэтому `x = CONFIG_ЧТО_ТО` собирается ровно до тех пор, пока опция
  * включена, и разваливается у того, кто её выключит. Ловится это только
- * сборкой с выключенной опцией, а у COMBO_WEB_READ_ONLY как раз default n. */
+ * сборкой: заглушки, по которым здесь проверяли синтаксис, макросы определяли
+ * сами. Так и вышло с COMBO_WEB_READ_ONLY, у которого default n. */
 #ifdef CONFIG_COMBO_READ_ONLY
 #  define NBD_READ_ONLY 1
 #else
@@ -50,15 +60,15 @@ static const char *TAG = "combo";
 
 /* ПОКА МАШИНА ДЕРЖИТСЯ ВВОДОМ, ПРИВОД НАШ.
  *
- * С включения ПЛИС сама держит ВВОД 2 с (fpga/hdl/autostart.v): у «Вектора» нет
+ * С включения ПЛИС сама держит ВВОД 2 с (hdl/autostart.v): у «Вектора» нет
  * сброса по питанию. Загрузчик машины ждёт готовности винта около 1,5 с и по
- * «занят» решает, что винта нет, -- а сброс привода, который делает прошивка,
+ * «занят» решает, что винта нет, — а сброс привода, который делает прошивка,
  * идёт дольше, а у раскручивающегося винта и секунды. Поэтому сброс здесь, до
  * сети: удержание продлеваем раз в секунду, пока привод не поднимется, и
  * отпускаем машину сами, не дожидаясь конца двух секунд.
  *
- * Только если ВВОД нажат СЕЙЧАС. Перезагрузка ESP посреди работы машины --
- * обновление по воздуху -- застаёт клавиши отпущенными, и тогда остаётся
+ * Только если ВВОД нажат СЕЙЧАС. Перезагрузка ESP посреди работы машины —
+ * обновление по воздуху — застаёт клавиши отпущенными, и тогда остаётся
  * прежний путь: сброс после сети, с захватом шины по тишине.
  *
  * Не дольше HOLD_MAX_MS. Без привода сброс тянется до своего тайм-аута в 31 с,
@@ -68,6 +78,28 @@ static const char *TAG = "combo";
  * Отпускает board_release: по настройке «загрузчик» машина пойдёт либо в ПЗУ,
  * либо сразу в подставной загрузчик. */
 #define HOLD_MAX_MS 10000u
+
+#ifdef CONFIG_COMBO_REV5
+/* rev5: привода нет, есть SD-карта. Пока ВВОД держит машину — залить
+ * квазидиски из образов (hdd_esp.h) и объявить винт; потом отпустить.
+ * Перезагрузка ESP на ходу (обновление) застаёт ВВОД отпущенным: тогда
+ * квазидиск не трогаем — в нём работа машины, — только винт. */
+static int rev5_boot(void)
+{
+    int held = board_vvod_held(), loader = 0;
+    uint32_t t0 = link_ms();
+
+    if (held) board_vvod_extend();
+    sd_mount();
+    if (held) kvaz_fill_all();
+    hdd_esp_start();
+    if (held) loader = board_release() == 1;
+    ESP_LOGI(TAG, "rev5 start in %u ms%s", (unsigned)(link_ms() - t0),
+             !held ? ", machine was running" :
+             loader ? ", booting the substitute loader" : ", booting from ROM");
+    return held;
+}
+#else
 
 static int early_drive_reset(void)
 {
@@ -96,10 +128,15 @@ static int early_drive_reset(void)
              loader ? "booting the substitute loader" : "booting from ROM");
     return 1;
 }
+#endif
 
-/* Почему плата перезапустилась -- первой строкой журнала. Журнал живёт в
+/* Почему плата перезапустилась — первой строкой журнала. Журнал живёт в
  * памяти и после сброса начинается заново, так что без этой строки падение,
  * сторож и просадка питания выглядят одинаково: просто «плата заново». */
+static const char *reset_name = "?";
+static int reset_bad;              /* сброс от паники, сторожа, питания */
+static char crash_why_boot[208];   /* причина этого сброса до открытия NVS */
+
 static void log_reset_reason(void)
 {
     static const char *const names[] = {
@@ -112,22 +149,109 @@ static void log_reset_reason(void)
     };
     esp_reset_reason_t r = esp_reset_reason();
     const char *n = ((unsigned)r < sizeof names / sizeof names[0] && names[r]) ? names[r] : "?";
+    reset_name = n;
+    reset_bad = r == ESP_RST_PANIC || r == ESP_RST_INT_WDT || r == ESP_RST_TASK_WDT
+             || r == ESP_RST_WDT || r == ESP_RST_BROWNOUT;
     if (r == ESP_RST_POWERON || r == ESP_RST_SW)
         ESP_LOGI(TAG, "reset reason: %s (%d)", n, (int)r);
     else
         ESP_LOGW(TAG, "reset reason: %s (%d)", n, (int)r);
 }
 
+/* Здоровье для /api/info: сколько работает, отчего был сброс, память. Плата
+ * пропадала из сети (03.11.2026), и по этим полям видно, перезагружалась ли
+ * она с тех пор и не тает ли куча. */
+/* СЧЁТЧИК ПАДЕНИЙ (03.11.2026). Сторож перезагружает плату сам, и падение,
+ * после которого она вернулась в сеть, иначе осталось бы незамеченным. Число
+ * и причина последнего лежат в NVS: переживают и питание; сбрасываются только
+ * явно (POST /api/health/clear, combo.py crashes-clear). */
+#define HEALTH_NS "health"
+static uint32_t crash_n;
+static char     crash_why[208];
+
+static void crash_count(int bad, const char *why)
+{
+    nvs_handle_t h;
+    size_t len = sizeof crash_why;
+
+    if (nvs_open(HEALTH_NS, NVS_READWRITE, &h) != ESP_OK) return;
+    nvs_get_u32(h, "n", &crash_n);
+    if (nvs_get_str(h, "why", crash_why, &len) != ESP_OK) crash_why[0] = 0;
+    if (bad) {
+        crash_n++;
+        snprintf(crash_why, sizeof crash_why, "%s", why);
+        nvs_set_u32(h, "n", crash_n);
+        nvs_set_str(h, "why", crash_why);
+        nvs_commit(h);
+        ESP_LOGW(TAG, "crash #%lu since last clear: %s", (unsigned long)crash_n, crash_why);
+    }
+    nvs_close(h);
+}
+
+static int crash_clear(void)
+{
+    nvs_handle_t h;
+
+    if (nvs_open(HEALTH_NS, NVS_READWRITE, &h) != ESP_OK) return -1;
+    nvs_erase_all(h);
+    nvs_commit(h);
+    nvs_close(h);
+    crash_n = 0; crash_why[0] = 0;
+    return 0;
+}
+
+/* ВНУТРЕННЯЯ куча отдельно (17.11.2026): на rev5 heap — это и 2 МБ PSRAM, и
+ * по нему не видно того, чего на деле не хватает, — памяти внутри модуля.
+ * Её берут стеки задач, буферы Wi-Fi и lwIP, mbedtls; при её нехватке у rev4
+ * отваливались сеть и звук. Без PSRAM (rev4) iheap совпадает с heap. */
+#define INTERNAL_CAPS (MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)
+
+static int sys_info(char *out, size_t max)
+{
+    return snprintf(out, max,
+                    "\"uptime\":%lu,\"reset\":\"%s\",\"crashes\":%lu,"
+                    "\"last_crash\":\"%s\",\"heap\":%u,"
+                    "\"heap_min\":%u,\"heap_big\":%u,"
+                    "\"iheap\":%u,\"iheap_min\":%u,\"iheap_big\":%u,\"main_stack_min\":%u,",
+                    (unsigned long)(esp_timer_get_time() / 1000000), reset_name,
+                    (unsigned long)crash_n, crash_why,
+                    (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT),
+                    (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_8BIT),
+                    (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT),
+                    (unsigned)heap_caps_get_free_size(INTERNAL_CAPS),
+                    (unsigned)heap_caps_get_minimum_free_size(INTERNAL_CAPS),
+                    (unsigned)heap_caps_get_largest_free_block(INTERNAL_CAPS),
+                    /* наименьший запас стека главной задачи за всё время, байт: переполнение портит соседние структуры (16.12.2026) */
+                    (unsigned)uxTaskGetStackHighWaterMark(xTaskGetHandle("main")));
+}
+
+/* Раз в пять минут — память в журнал: если плата упадёт от нехватки, в
+ * журнале прошлой загрузки будет видно, как куча таяла. Чаще — строки
+ * вытеснят из восьми килобайт кольца всё остальное. */
+static void heap_tick(void *arg)
+{
+    (void)arg;
+    ESP_LOGI(TAG, "up %lu s, heap %u (min %u, largest %u), internal %u (min %u, largest %u)",
+             (unsigned long)(esp_timer_get_time() / 1000000),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_free_size(INTERNAL_CAPS),
+             (unsigned)heap_caps_get_minimum_free_size(INTERNAL_CAPS),
+             (unsigned)heap_caps_get_largest_free_block(INTERNAL_CAPS));
+}
+
 void app_main(void)
 {
-    /* ОБЕ СТРУКТУРЫ ОБНУЛЯЮТСЯ, и это не бережливость.
+    /* ОБЕ СТРУКТУРЫ ОБНУЛЯЮТСЯ, и это не бережливость, а разбор аварии.
      *
-     * http_cfg_t лежит на стеке, а поля model и serial здесь заполняются не
-     * всегда. В api_info стоит защита «cfg->model ? cfg->model : ""» — от НУЛЯ
-     * она спасает, а от мусора со стека нет: первый же запрос /api/info уронил
-     * бы плату в LoadProhibited внутри strlen. Морда при этом выглядит так,
-     * будто отвергает вход: плата перезагружается, ключ сессии меняется, и её
-     * выбрасывает на логин по кругу. */
+     * http_cfg_t лежит на стеке, а поля model и serial здесь никто не заполнял:
+     * на стенде они берутся из опознания привода, а тут про них забыли. В
+     * api_info стоит защита «cfg->model ? cfg->model : ""» — от НУЛЯ она
+     * спасает, а от мусора со стека нет, и первый же запрос /api/info уронил
+     * плату в LoadProhibited внутри strlen. Морда при этом выглядела так, будто
+     * отвергает вход: плата перезагружалась, ключ сессии менялся, и её
+     * выбрасывало на логин по кругу. */
     net_cfg_t cfg = { 0 };
     http_cfg_t web = { 0 };
     static ata_dev_t drive;
@@ -153,6 +277,19 @@ void app_main(void)
        подключении к сети, а они печатаются через несколько миллисекунд. */
     eslog_start();
     log_reset_reason();
+    {
+        char why[208];
+        int had = crashlog_report(why, sizeof why);
+        if (had) reset_bad = 1;
+        else snprintf(why, sizeof why, "%s", reset_name);
+        snprintf(crash_why_boot, sizeof crash_why_boot, "%s", why);
+    }
+    {
+        static esp_timer_handle_t ht;
+        const esp_timer_create_args_t a = { .callback = heap_tick, .name = "heap" };
+        if (esp_timer_create(&a, &ht) == ESP_OK)
+            esp_timer_start_periodic(ht, 300ULL * 1000000);
+    }
 
     e = nvs_flash_init();
 
@@ -161,9 +298,10 @@ void app_main(void)
         e = nvs_flash_init();
     }
     ESP_ERROR_CHECK(e);
+    crash_count(reset_bad, crash_why_boot);
 
-    /* ШИНА ДО СЕТИ -- ради машины, которую ПЛИС держит ВВОДОМ: см.
-     * early_drive_reset. Не вышло поднять SPI -- скажем об этом после сети,
+    /* ШИНА ДО СЕТИ — ради машины, которую ПЛИС держит ВВОДОМ: см.
+     * early_drive_reset. Не вышло поднять SPI — скажем об этом после сети,
      * когда журнал можно будет прочитать. */
     link_ok = link_open() == 0;
     if (link_ok) {
@@ -171,24 +309,38 @@ void app_main(void)
          * не в нас: команда C_REQ поднимает его, C_REL снимает. Перезагрузись ESP
          * посреди владения — скажем, обновившись по воздуху, — и запрос останется
          * поднятым. Арбитр, отобрав шину по времени, взводит locked и до СНЯТИЯ
-         * запроса больше её не даёт (fpga/hdl/ide_arb.v, S_CPU): новый C_REQ ничего не
+         * запроса больше её не даёт (hdl/ide_arb.v, S_CPU): новый C_REQ ничего не
          * меняет, потому что запрос и так стоит.
          *
-         * Тогда сброс привода ждёт шину все 31 секунды тайм-аута и сдаётся с
-         * «kept BSY», опознание — с «arbiter did not grant the bus», и привод
-         * остаётся мёртвым, хотя жив. Один C_REL в начале снимает весь этот
-         * класс отказов. */
+         * Именно так плата и повисла после обновления на v1.6: сброс привода ждал
+         * шину все 31 секунды тайм-аута и сдался с «kept BSY», опознание — с
+         * «arbiter did not grant the bus», привод остался мёртвым, хотя был жив.
+         * Один C_REL в начале снимает весь этот класс отказов. */
         combo_release();
         board_init();
         if (board_present())
             ESP_LOGI(TAG, "FPGA nodes 0x%02x/0x%02x", board_features(),
                      board_features2());
+#ifdef CONFIG_COMBO_REV5
+        early = rev5_boot();
+        /* ссылка нужна и компоновщику: без неё soft_esp.o из архива не
+         * берётся, и /api/soft отдал бы пустую заглушку из http.c */
+        ESP_LOGI(TAG, "%d Vector programs built in", soft_count());
+#ifdef CONFIG_COMBO_BLE_PAD
+        blepad_start();
+#endif
+#else
         early = early_drive_reset();
+#endif
+#ifdef CONFIG_COMBO_REV5
+        board_tick_start();             /* мышь и громкость: счёт в ESP */
+        blit_start();                   /* блиттер: кольцо из квазидиска, слой в PSRAM */
+#endif
 #ifdef CONFIG_COMBO_USB_MOUSE
         mouse_start();
 #endif
-        /* Канал с «Вектором» (CL.COM, TERM.COM): опрос сам ждёт битстрима
-         * с каналом. Модем и экран терминала -- до него: канал их зовёт. */
+        /* Канал с «Вектором» (SETUP.COM, TERM.COM): опрос сам ждёт битстрима
+         * с каналом. Модем и экран терминала — до него: канал их зовёт. */
         modem_start();
         vchan_start();
     }
@@ -198,8 +350,11 @@ void app_main(void)
      * Сохранённая сеть перекрывает зашитую при сборке: зашитая — это то, что
      * знал сборщик, сохранённая — то, что сказал хозяин платы, и последнее
      * слово за ним. Не вышло подключиться — плата поднимает свою точку и ждёт
-     * указаний, вместо того чтобы вечно перебирать попытки в тишине: у платы в
-     * машине сказать о беде иначе некому. */
+     * указаний, вместо того чтобы вечно перебирать попытки в тишине.
+     *
+     * Раньше здесь стоял return: нет сети — «нечего делать». Для платы на
+     * шнурке это было верно, для платы в машине — нет: сказать о беде было бы
+     * некому, а починить нечем. */
     {
         static char ssid[33], pass[65];
         int state = netcfg_load(ssid, sizeof ssid, pass, sizeof pass);
@@ -233,6 +388,8 @@ void app_main(void)
     e = esp_vfs_spiffs_register(&fs);
     if (e != ESP_OK)
         ESP_LOGW(TAG, "static files not mounted (%s): the API will work, the web UI will not", esp_err_to_name(e));
+    else
+        ota_www_tag();
 
     cfg.port      = CONFIG_COMBO_NBD_PORT;
     cfg.read_only = NBD_READ_ONLY;
@@ -257,11 +414,12 @@ void app_main(void)
 
     /* Привода нет — морду всё равно поднимаем.
      *
-     * Всё, что нужно человеку, здесь уже есть: ata_drive_state() отдаёт
-     * «мёртв», /api/info кладёт это в поле drive, морда рисует красным, и там
-     * же есть кнопка сброса привода. Молчи плата по сети, единственным
-     * способом понять, что случилось, был бы кабель и журнал — при том, что
-     * морда сделана ровно для этого.
+     * Раньше здесь стоял return, и плата в этом случае молчала по сети целиком.
+     * А ведь всё, что нужно человеку, уже написано и просто не доживало до
+     * работы: ata_drive_state() отдаёт «мёртв», /api/info кладёт это в поле
+     * drive, морда рисует красным, и там же есть кнопка сброса привода. То есть
+     * единственный способ понять, что случилось, был воткнуть кабель и читать
+     * журнал — при том, что морда сделана ровно для этого.
      *
      * Случай не выдуманный: отвалившийся шлейф IDE выглядит именно так. Да и
      * плата без привода вовсе — обычное дело, пока её проверяют на столе.
@@ -274,10 +432,11 @@ void app_main(void)
        делать это, пока не решено, чья это плата и куда она подключается, ни к
        чему. Заодно настройка идёт быстрее: опознание занимает секунды. */
     /* СБРОС ПЕРЕД ОПОЗНАНИЕМ. По ATA привод после подачи питания положено
-     * сбросить. Без сброса CompactFlash на живой плате отвечает на регистры,
-     * но данных по IDENTIFY не отдаёт (DRQ не поднимается) — карте нужен
-     * сброс, тем более что её вставляют и вынимают на ходу. */
-    /* Сброс уже был, пока машина держалась ВВОДОМ, -- тогда только дождаться
+     * сбросить, а мы шли прямо к IDENTIFY. На стенде это сходило: там привод
+     * уже был в порядке. На живой плате CompactFlash отвечала на регистры, но
+     * данных по IDENTIFY не отдавала (DRQ не поднимался) — карте нужен сброс,
+     * тем более что её вставляют и вынимают на ходу. */
+    /* Сброс уже был, пока машина держалась ВВОДОМ, — тогда только дождаться
      * его конца, если привод ещё раскручивается. Тот сброс делается и в
      * режиме настройки: машина в этот миг стоит в сбросе, и трогать привод
      * ей не мешает. */
@@ -307,8 +466,8 @@ void app_main(void)
              * картину от случайной. */
             uint8_t st1 = combo_status(), st2 = combo_status();
             ESP_LOGE(TAG, "no answer from the FPGA over SPI: status 0x%02x, "
-                          "0x%02x (bit 7 must be 1); check that the FPGA is "
-                          "configured (DONE high)", st1, st2);
+                          "0x%02x (bit 7 must be 1); check the XS6 wiring and "
+                          "that the FPGA is configured (DONE high)", st1, st2);
         }
         else
             ESP_LOGE(TAG, "drive not responding (%s): status 0x%02x, error "
@@ -338,6 +497,9 @@ void app_main(void)
     web.rssi      = wifi_rssi;
     web.survey    = wifi_survey_text;
     web.log       = eslog_text;
+    web.log_prev  = eslog_prev_text;
+    web.sys       = sys_info;
+    web.health_clear = crash_clear;
     /* Обновление из сети — только когда плата В СЕТИ: в режиме настройки идти
        за манифестом некуда, и предлагать это человеку незачем. */
     if (!setup) {
@@ -349,6 +511,8 @@ void app_main(void)
     web.setup     = setup;
     web.nets      = wifi_networks;
     web.join      = netcfg_save;
+    web.ui_get    = netcfg_ui_get;
+    web.ui_set    = netcfg_ui_set;
     web.setup_secret = setup_secret;
     /* Пусто, когда привода нет: морда покажет прочерк, и это честно. */
     web.model     = have_drive ? drive.model  : "";
