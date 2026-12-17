@@ -56,7 +56,6 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 | декодер MP3 minimp3 | `firmware/vendor/minimp3/` | [github.com/lieff/minimp3](https://github.com/lieff/minimp3) | CC0 1.0, текст — `firmware/vendor/minimp3/LICENSE` |
 | проигрыватель модулей micromod | `firmware/vendor/micromod/` | Martin Cameron, [github.com/martincameron/micromod](https://github.com/martincameron/micromod) | модифицированная BSD (3 пункта), текст — `firmware/vendor/micromod/licence.txt` |
 | шрифт Terminus 4.49.1 (CP866, 8x16) | `firmware/vendor/terminus/`, таблица в `firmware/font866.c` | Dimitar Zhekov, [terminus-font.sourceforge.net](https://terminus-font.sourceforge.net) | SIL Open Font License 1.1, текст — `firmware/vendor/terminus/OFL.TXT` |
-| ядро блиттера | `firmware/vendor/blit2/` | то же ядро, что в эмуляторах «Вектора» автора ComboLite; с расширением TEXT, описанным в `firmware/vendor/blit2/README.txt` | GNU GPL v3, как весь репозиторий |
 
 ## Веб-интерфейс
 
