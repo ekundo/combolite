@@ -31,6 +31,9 @@ int  pcm_io_whole(const pcm_io_t *io);
 /* Закрыть: файл дорожки — fclose, ячейку не трогает. */
 void pcm_io_close(pcm_io_t *io);
 
+/* Забыть кэш чтения файла ячейки перед его fclose без источника. */
+void pcm_io_forget(const FILE *f);
+
 /* 1 — расширение из тех, что проигрыватель умеет. */
 int pcm_src_known(const char *name);
 /* Открыть файл; 0 — открыт, src готов. */

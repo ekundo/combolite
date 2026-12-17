@@ -30,6 +30,9 @@
 
 static const char *TAG = "fetch";
 
+/* Запас стека задачи в журнал (байт, ни разу не тронуто): по нему видно, хватает ли FETCH_STACK. */
+#define LOG_STACK() ESP_LOGI(TAG, "stack: %u bytes never used", (unsigned)uxTaskGetStackHighWaterMark(NULL))
+
 #define SB_SIZE 4096
 
 static StreamBufferHandle_t sb;
@@ -92,6 +95,7 @@ static void fetch_task(void *arg)
         }
     }
     if (c) esp_http_client_cleanup(c);
+    LOG_STACK();
     running = 0;
     vTaskDelete(0);
 }
@@ -213,6 +217,7 @@ out:
     mbedtls_ctr_drbg_free(&drbg);
     mbedtls_entropy_free(&ent);
     mbedtls_net_free(&net);
+    LOG_STACK();
     running = 0;
     vTaskDelete(0);
 }
@@ -225,7 +230,11 @@ out:
  * TLS-туннель. */
 #define FETCH_CAPS (MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)
 #ifdef CONFIG_COMBO_REV5
-#define FETCH_STACK 5632                        /* внутренняя куча дроблена: самый большой кусок 7-9 КБ, 8192 не находилось (16.12.2026) */
+/* 8 КБ, как у проверки обновлений: рукопожатие mbedtls с цепочкой из набора корневых берёт ~4,5 КБ (update.c), а с
+ * esp_http_client или esp_tls и журналом выше 5,6 КБ. 16.12.2026 стек урезали до 5632, чтобы он нашёлся в дроблёной
+ * внутренней куче; нехватка стека хуже отказа: переполнение портило соседний блок кучи (аудит падений 18.12.2026).
+ * Нет куска в 8 КБ -- start() отказывает, и это видно в журнале. */
+#define FETCH_STACK 8192
 #define FETCH_NEED (FETCH_STACK + 10 * 1024)       /* rev5: mbedtls в PSRAM, внутри только стек задачи и сокеты */
 #else
 #define FETCH_STACK 8192
@@ -327,6 +336,7 @@ out:
     mbedtls_ctr_drbg_free(&drbg);
     mbedtls_entropy_free(&ent);
     mbedtls_net_free(&net);
+    LOG_STACK();
     running = 0;
     vTaskDelete(0);
 }

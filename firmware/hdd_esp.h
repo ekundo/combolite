@@ -68,6 +68,9 @@ int  rev5_file_name(int kind, int i, char *out, int max);
 /* Смонтировать карту в /sd. 0 — смонтирована. */
 int  sd_mount(void);
 int  sd_mounted(void);
+/* Сторож карты (hdd_esp.c): опрос состояния раз в секунду. Счётчики: опросов без ответа, (не используется),
+ * случаев, когда карта замолчала (два неответа подряд). */
+void sd_wd_stats(unsigned *probe_fail, unsigned *reinit_ok, unsigned *reinit_fail);
 
 /* Залить квазидиски из образов, пока ВВОД держит машину (board_vvod_*).
  * Сколько залито — в журнал; машину не отпускает. */

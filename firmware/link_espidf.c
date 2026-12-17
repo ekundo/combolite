@@ -13,6 +13,7 @@
  */
 
 #include "link.h"
+#include "hangwd.h"
 
 #include "driver/gpio.h"
 #include "driver/spi_master.h"
@@ -120,7 +121,7 @@ int link_open(void)
 
     gpio_config(&cs);
     gpio_set_level(CONFIG_COMBO_PIN_CS, 1);         /* не выбран */
-    if (!bus_lock) bus_lock = xSemaphoreCreateRecursiveMutex();
+    if (!bus_lock) { bus_lock = xSemaphoreCreateRecursiveMutex(); hangwd_lock_register("bus", bus_lock); }
 
     e = spi_bus_initialize(CONFIG_COMBO_SPI_HOST, &bus, SPI_DMA_CH_AUTO);
     if (e != ESP_OK) { ESP_LOGE(TAG, "SPI bus init failed: %s", esp_err_to_name(e)); return -1; }
@@ -160,12 +161,12 @@ void link_close(void)
 /* Шина за этой задачей на несколько посылок подряд (CS не трогает): пара
  * C_MIX «источник, коэффициент» (board_tick_esp.c) не должна перемежаться
  * чужими C_MIX. Вложенный, как link_select. */
-void link_hold(void)    { if (bus_lock) xSemaphoreTakeRecursive(bus_lock, portMAX_DELAY); }
+void link_hold(void)    { if (bus_lock) HANGWD_TAKE_R(bus_lock, "bus"); }
 void link_release(void) { if (bus_lock) xSemaphoreGiveRecursive(bus_lock); }
 
 void link_select(void)
 {
-    if (bus_lock) xSemaphoreTakeRecursive(bus_lock, portMAX_DELAY);
+    if (bus_lock) HANGWD_TAKE_R(bus_lock, "bus");
     gpio_set_level(CONFIG_COMBO_PIN_CS, 0);
 }
 

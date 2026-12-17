@@ -12,12 +12,14 @@
 #include "combo.h"   /* combo_status: сырой байт от ПЛИС в сообщении об отказе */
 #include "link.h"
 #include "serve.h"
+#include "srvwd.h"
 #include "vchan.h"
 #include "modem.h"
 #include "eslog.h"
 #include "crashlog.h"
 #include "netcfg.h"
 #include "ota.h"
+#include "hangwd.h"
 #include "update.h"
 #include "wifi.h"
 #include "hdd_esp.h"     /* rev5: SD-карта, винт и квазидиск из образов */
@@ -136,6 +138,7 @@ static int early_drive_reset(void)
 static const char *reset_name = "?";
 static int reset_bad;              /* сброс от паники, сторожа, питания */
 static char crash_why_boot[208];   /* причина этого сброса до открытия NVS */
+static char crash_more_boot[232];  /* ядро, стек и куча перед падением (crashlog_more) */
 
 static void log_reset_reason(void)
 {
@@ -168,20 +171,24 @@ static void log_reset_reason(void)
 #define HEALTH_NS "health"
 static uint32_t crash_n;
 static char     crash_why[208];
+static char     crash_more[232];    /* то же для последнего падения: /api/info "crash_more" */
 
-static void crash_count(int bad, const char *why)
+static void crash_count(int bad, const char *why, const char *more)
 {
     nvs_handle_t h;
-    size_t len = sizeof crash_why;
+    size_t len = sizeof crash_why, mlen = sizeof crash_more;
 
     if (nvs_open(HEALTH_NS, NVS_READWRITE, &h) != ESP_OK) return;
     nvs_get_u32(h, "n", &crash_n);
     if (nvs_get_str(h, "why", crash_why, &len) != ESP_OK) crash_why[0] = 0;
+    if (nvs_get_str(h, "more", crash_more, &mlen) != ESP_OK) crash_more[0] = 0;
     if (bad) {
         crash_n++;
         snprintf(crash_why, sizeof crash_why, "%s", why);
+        snprintf(crash_more, sizeof crash_more, "%s", more);
         nvs_set_u32(h, "n", crash_n);
         nvs_set_str(h, "why", crash_why);
+        nvs_set_str(h, "more", crash_more);
         nvs_commit(h);
         ESP_LOGW(TAG, "crash #%lu since last clear: %s", (unsigned long)crash_n, crash_why);
     }
@@ -196,7 +203,8 @@ static int crash_clear(void)
     nvs_erase_all(h);
     nvs_commit(h);
     nvs_close(h);
-    crash_n = 0; crash_why[0] = 0;
+    crash_n = 0; crash_why[0] = 0; crash_more[0] = 0;
+    hangwd_clear();
     return 0;
 }
 
@@ -206,15 +214,23 @@ static int crash_clear(void)
  * отваливались сеть и звук. Без PSRAM (rev4) iheap совпадает с heap. */
 #define INTERNAL_CAPS (MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)
 
+__attribute__((weak)) void sd_wd_stats(unsigned *pf, unsigned *ro, unsigned *rf) { *pf = *ro = *rf = 0; }
+
 static int sys_info(char *out, size_t max)
 {
-    return snprintf(out, max,
+    unsigned pf, ro, rf;
+    char low[80];
+    int n;
+
+    crashlog_low_stacks(low, sizeof low);
+    n = snprintf(out, max,
                     "\"uptime\":%lu,\"reset\":\"%s\",\"crashes\":%lu,"
-                    "\"last_crash\":\"%s\",\"heap\":%u,"
+                    "\"last_crash\":\"%s\",\"crash_more\":\"%s\",\"heap\":%u,"
                     "\"heap_min\":%u,\"heap_big\":%u,"
-                    "\"iheap\":%u,\"iheap_min\":%u,\"iheap_big\":%u,\"main_stack_min\":%u,",
+                    "\"iheap\":%u,\"iheap_min\":%u,\"iheap_big\":%u,\"main_stack_min\":%u,"
+                    "\"psram\":%u,\"psram_big\":%u,\"idma\":%u,\"stk_low\":\"%s\",",
                     (unsigned long)(esp_timer_get_time() / 1000000), reset_name,
-                    (unsigned long)crash_n, crash_why,
+                    (unsigned long)crash_n, crash_why, crash_more,
                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT),
                     (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_8BIT),
                     (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT),
@@ -222,7 +238,19 @@ static int sys_info(char *out, size_t max)
                     (unsigned)heap_caps_get_minimum_free_size(INTERNAL_CAPS),
                     (unsigned)heap_caps_get_largest_free_block(INTERNAL_CAPS),
                     /* наименьший запас стека главной задачи за всё время, байт: переполнение портит соседние структуры (16.12.2026) */
-                    (unsigned)uxTaskGetStackHighWaterMark(xTaskGetHandle("main")));
+                    (unsigned)uxTaskGetStackHighWaterMark(xTaskGetHandle("main")),
+                    /* PSRAM и DMA-память отдельно (rev4: нули/те же), и три задачи с наименьшим запасом стека (байт) */
+                    (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+                    (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM),
+                    (unsigned)heap_caps_get_free_size(MALLOC_CAP_DMA), low);
+    sd_wd_stats(&pf, &ro, &rf);
+    if (n > 0 && (size_t)n < max)
+        n += snprintf(out + n, max - (size_t)n, "\"sd_wd\":[%u,%u,%u],", pf, ro, rf);
+    /* recoveries -- сколько раз плата сама вышла из зависания (сторож зависаний или
+     * сторож задач), hang_info -- сводка последнего: hangwd.h */
+    if (n > 0 && (size_t)n < max)
+        n += hangwd_info(out + n, max - (size_t)n);
+    return n;
 }
 
 /* Раз в пять минут — память в журнал: если плата упадёт от нехватки, в
@@ -283,7 +311,10 @@ void app_main(void)
         if (had) reset_bad = 1;
         else snprintf(why, sizeof why, "%s", reset_name);
         snprintf(crash_why_boot, sizeof crash_why_boot, "%s", why);
+        crash_more_boot[0] = 0;
+        if (had) crashlog_more(crash_more_boot, sizeof crash_more_boot);
     }
+    crashlog_watch();
     {
         static esp_timer_handle_t ht;
         const esp_timer_create_args_t a = { .callback = heap_tick, .name = "heap" };
@@ -298,7 +329,14 @@ void app_main(void)
         e = nvs_flash_init();
     }
     ESP_ERROR_CHECK(e);
-    crash_count(reset_bad, crash_why_boot);
+    crash_count(reset_bad, crash_why_boot, crash_more_boot);
+    {
+        esp_reset_reason_t rr = esp_reset_reason();
+        /* сторож задач и прерываний сводки не пишут: что успела записать crashlog, то и сохраняем */
+        hangwd_boot(rr == ESP_RST_TASK_WDT ? "twdt" : rr == ESP_RST_INT_WDT ? "int_wdt"
+                    : rr == ESP_RST_WDT ? "wdt" : NULL, crash_why_boot);
+        hangwd_start();             /* загрузке дано 180 с, до hangwd_ready() перед srv_run */
+    }
 
     /* ШИНА ДО СЕТИ — ради машины, которую ПЛИС держит ВВОДОМ: см.
      * early_drive_reset. Не вышло поднять SPI — скажем об этом после сети,
@@ -543,7 +581,9 @@ void app_main(void)
        смонтирована, сервер настроен. Сказать об этом надо ДО srv_run: он не
        возвращается, и после него сказать будет некому. */
     ota_mark_good();
+    hangwd_ready();                 /* загрузка кончилась: дальше сторожим сервер */
 
+    srvwd_start(xTaskGetCurrentTaskHandle());   /* встанет сервер — перезагрузка с причиной (srvwd.h) */
     srv_run(&web, have_drive ? &cfg : 0, 0);    /* не возвращается */
     ESP_LOGE(TAG, "server stopped");
 }

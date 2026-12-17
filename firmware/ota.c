@@ -18,6 +18,7 @@
 #include "ota.h"
 #include "http.h"
 #include "crashlog.h"
+#include "hangwd.h"
 
 static const char *TAG = "ota";
 
@@ -72,6 +73,7 @@ static void slow_begin(slow_t *s, const char *what)
     const esp_timer_create_args_t a = { .callback = slow_stuck, .name = "otaslow" };
 
     s->what = what;
+    hangwd_busy(SLOW_MAX_S + 15);        /* пауза без обмена законна: сторож зависаний (hangwd.h) не считает */
     s->pri = uxTaskPriorityGet(NULL);
     slow_what = what;
     if (!slow_tmr && esp_timer_create(&a, &slow_tmr) != ESP_OK) slow_tmr = 0;
@@ -84,6 +86,7 @@ static void slow_begin(slow_t *s, const char *what)
 static esp_err_t slow_end(slow_t *s, esp_err_t e)
 {
     vTaskPrioritySet(NULL, s->pri);
+    hangwd_idle();
     if (slow_tmr) esp_timer_stop(slow_tmr);
     ESP_LOGI(TAG, "%s: %lu ms, %s", s->what,
              (unsigned long)((esp_timer_get_time() - s->t0) / 1000), esp_err_to_name(e));

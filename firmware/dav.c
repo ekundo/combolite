@@ -2,6 +2,8 @@
 
 #include "dav.h"
 #include "serve.h"
+#include "hangwd.h"
+#include "srvwd.h"
 #include "sha256.h"
 
 #include <dirent.h>
@@ -42,6 +44,7 @@ static int wr(int s, const void *buf, size_t n)
     const uint8_t *p = buf;
     while (n) {
         ssize_t k = send(s, p, n, 0);
+        if (k > 0) srvwd_beat();        /* сторож сервера, srvwd.h */
         if (k < 0) {
             if (errno == EINTR) continue;
             /* Недосланное бросить сразу, как в http.c (rev4 419e0c5): иначе
@@ -52,18 +55,33 @@ static int wr(int s, const void *buf, size_t n)
             setsockopt(s, SOL_SOCKET, SO_LINGER, &lg, sizeof lg);
             return -1;
         }
+        hangwd_progress();
         p += k; n -= (size_t)k;
     }
     return 0;
 }
 
+/* Срок на один вызов приёма, как RD_MAX_S в http.c: клиент по байту раз в 4 с
+ * держал бы сервер часами (17.12.2026). Тело PUT читается кусками по вызову. */
+static long mono_s(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long)ts.tv_sec;
+}
+
 static int rd(int s, void *buf, size_t n)
 {
     uint8_t *p = buf;
+    long t0 = mono_s();
     while (n) {
-        ssize_t k = recv(s, p, n, 0);
+        ssize_t k;
+        if (mono_s() - t0 > 60) return -1;
+        k = recv(s, p, n, 0);
         if (k == 0) return -1;
         if (k < 0) { if (errno == EINTR) continue; return -1; }
+        hangwd_progress();
+        srvwd_beat();
         p += k; n -= (size_t)k;
     }
     return 0;
@@ -150,7 +168,9 @@ static int authorized(const char *h, const char *end)
 
 /* -------------------------------------------------------------- пути */
 
-/* «/fdd/%D0%B8.fdd» -> «<корень>/fdd/и.fdd». Ни «..», ни нулей. 0 — годится. */
+/* «/fdd/%D0%B8.fdd» -> «<корень>/fdd/и.fdd». Ни «..», ни нулей. 0 — годится.
+ * Путь длиннее буфера -- отказ: обрезанный назвал бы другой файл (PUT писал бы
+ * в чужое имя, DELETE и MOVE трогали бы чужое). */
 static int local(const char *p, char *out, size_t max, char *rel, size_t rmax)
 {
     char d[PATH_LEN];
@@ -163,8 +183,11 @@ static int local(const char *p, char *out, size_t max, char *rel, size_t rmax)
             d[k++] = (char)c; p += 3;
         } else d[k++] = *p++;
     }
+    if (*p && *p != '?') return -1;                  /* не поместился */
     d[k] = 0;
-    if (strstr(d, "/../") || !strcmp(d, "/..") || !strncmp(d, "../", 3)) return -1;
+    if (strchr(d, '\\')) return -1;                  /* для FatFs это тоже разделитель */
+    if (strstr(d, "/../") || !strcmp(d, "/..") || !strncmp(d, "../", 3) ||
+        (k >= 3 && !strcmp(d + k - 3, "/.."))) return -1;     /* «/x/..» -- корень карты, в обход запрета на «/» */
     while (k > 1 && d[k - 1] == '/') d[--k] = 0;     /* хвостовая косая */
     if (!d[0]) { d[0] = '/'; d[1] = 0; }
     if (rel) snprintf(rel, rmax, "%s", d);
@@ -338,6 +361,19 @@ static int body_to(int s, FILE *f, const char *pre, size_t have, long len, int c
     }
 }
 
+/* Тело запроса, который всё равно будет отвергнут (нет входа, плохой путь):
+ * дочитать и выбросить, чтобы ответ не затёрло сбросом соединения. Но не
+ * сколько попросят: без входа Content-Length в гигабайт держал бы однопоточный
+ * сервер, пока клиент льёт данные (как DRAIN_MAX в http.c). Кусками (chunked)
+ * длину не знаем -- тоже не вычитываем. 0 -- вычитано, -1 -- закрыть. */
+#define DAV_DRAIN_MAX 1048576L
+
+static int discard(int s, const char *pre, size_t have, long len, int chunked)
+{
+    if (chunked || len > DAV_DRAIN_MAX) return -1;
+    return body_to(s, 0, pre, have, len, chunked);
+}
+
 /* -------------------------------------------------------------- прочее */
 
 static int __attribute__((noinline)) copy_file(const char *a, const char *b)
@@ -348,7 +384,11 @@ static int __attribute__((noinline)) copy_file(const char *a, const char *b)
     int rc = 0;
     if (!f) return -1;
     if (!(g = fopen(b, "wb"))) { fclose(f); return -1; }
-    while ((n = fread(buf, 1, CHUNK, f)) > 0) if (fwrite(buf, 1, n, g) != n) { rc = -1; break; }
+    while ((n = fread(buf, 1, CHUNK, f)) > 0) {
+        if (fwrite(buf, 1, n, g) != n) { rc = -1; break; }
+        srvwd_beat();
+        hangwd_progress();          /* сети нет, но копия идёт: сторож зависаний ждёт отметок раз в минуту (hangwd.h) */
+    }
     fclose(f);
     if (fclose(g) != 0) rc = -1;
     return rc;
@@ -366,6 +406,8 @@ static int __attribute__((noinline)) rm_tree(const char *p)
             if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
             snprintf(c, sizeof c, "%s/%s", p, e->d_name);
             rm_tree(c);
+            srvwd_beat();
+            hangwd_progress();
         }
         if (d) closedir(d);
         return rmdir(p);
@@ -379,6 +421,7 @@ static int __attribute__((noinline)) dest(const char *h, const char *end, char *
     char d[PATH_LEN * 3];
     const char *p;
     if (!hval(h, end, "Destination", d, sizeof d)) return -1;
+    if (strlen(d) >= sizeof d - 1) return -1;          /* hval обрезал: «до куда дошли» -- не адрес */
     p = strstr(d, "://");
     p = p ? strchr(p + 3, '/') : d;
     if (!p || strncmp(p, "/dav", 4) || (p[4] && p[4] != '/')) return -1;
@@ -394,13 +437,13 @@ int dav_request(int fd, int keep, const char *m, const char *path,
     int chunked = hval(h, end, "Transfer-Encoding", te, sizeof te) && strstr(te, "chunked");
     struct stat st;
 
-    if (!on) { body_to(fd, 0, body, have, len, chunked); return reply(fd, 0, 404, "Not Found", 0); }
+    if (!on) { discard(fd, body, have, len, chunked); return reply(fd, 0, 404, "Not Found", 0); }
     if (!authorized(h, end)) {
-        body_to(fd, 0, body, have, len, chunked);
+        if (discard(fd, body, have, len, chunked) < 0) keep = 0;
         return reply(fd, keep, 401, "Unauthorized", "WWW-Authenticate: Basic realm=\"ComboLite SD\"\r\n");
     }
     if (local(path, full, sizeof full, rel, sizeof rel) != 0) {
-        body_to(fd, 0, body, have, len, chunked);
+        if (discard(fd, body, have, len, chunked) < 0) keep = 0;
         return reply(fd, keep, 400, "Bad Request", 0);
     }
 
@@ -450,10 +493,17 @@ int dav_request(int fd, int keep, const char *m, const char *path,
     }
     if (!strcmp(m, "MOVE") || !strcmp(m, "COPY")) {
         char to[PATH_LEN + 96], to_rel[PATH_LEN], ow[4] = "T";
-        int existed;
+        int existed, same;
         if (dest(h, end, to, sizeof to, to_rel, sizeof to_rel) != 0) return reply(fd, keep, 400, "Bad Request", 0);
         hval(h, end, "Overwrite", ow, sizeof ow);
         existed = stat(to, &st) == 0;
+        /* Цель, совпавшая с источником (FAT не различает регистр), -- не «уже
+         * есть»: rm_tree(to) стёр бы сам источник, а rename или copy потом не
+         * нашли бы его. На себя -- 403 (RFC 4918, 9.8.5); смена одного регистра
+         * в имени идёт прямым rename без удаления. */
+        same = !strcasecmp(full, to);
+        if (same && (m[0] == 'C' || !strcmp(full, to))) return reply(fd, keep, 403, "Forbidden", 0);
+        if (same) existed = 0;
         if (existed && ow[0] == 'F') return reply(fd, keep, 412, "Precondition Failed", 0);
         if (m[0] == 'M') tell(rel);
         tell(to_rel);

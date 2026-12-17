@@ -1,4 +1,5 @@
 /* Обновление из сети. Пояснения — в update.h. */
+#include "srvwd.h"
 #include "sdkconfig.h"
 
 #include <stdlib.h>
@@ -9,6 +10,7 @@
 #include "esp_heap_caps.h"
 #include "esp_http_client.h"
 #include "esp_log.h"
+#include "hangwd.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -78,6 +80,15 @@ static const char *TAG = "combo-upd";
  * по 2 КБ (перенаправления, см. stream_in). */
 #define APPLY_BIG     (18 * 1024)
 #define APPLY_MORE    (8 * 1024)
+/* Стеки задач проверки и установки: внутренняя память, и на rev5 они единственное, что TLS берёт оттуда. Проверка по
+ * расписанию шла на 6 КБ, а по запросу на 8 КБ (с 8 КБ у main рукопожатие mbedtls падало, 16.12.2026): через 5 минут
+ * после загрузки плата падала в IDLE1 и esp_timer при очистке задачи update (аудит 18.12.2026). Стек выбран один. */
+#ifdef CONFIG_COMBO_REV5
+#define INT_KEEP      (12 * 1024)       /* внутренней кучи свободно после создания задачи */
+#define INT_BIG       (4 * 1024)        /* и самый большой её кусок */
+#endif
+#define CHECK_STACK   8192
+#define APPLY_STACK   10240
 
 static update_state_t state;
 
@@ -177,6 +188,7 @@ static int fetch(const char *url, char **out, size_t max)
     while ((size_t)got < max) {
         n = esp_http_client_read(c, *out + got, (int)(max - (size_t)got));
         if (n <= 0) break;
+        srvwd_beat();           /* скачивание идёт в задаче сервера: он не завис, srvwd.h */
         got += n;
     }
     esp_http_client_cleanup(c);
@@ -276,6 +288,20 @@ static int heap_ok(size_t need_free, size_t need_big, char *why, size_t max)
     size_t fr = heap_caps_get_free_size(TLS_CAPS);
     size_t big = heap_caps_get_largest_free_block(TLS_CAPS);
 
+#ifdef CONFIG_COMBO_REV5
+    /* TLS_CAPS на rev5 включает PSRAM, и счёт выше проходит всегда. Внутри остаются стек задачи (он уже выделен),
+     * сокеты и буферы lwIP/Wi-Fi: без запаса внутренней кучи рукопожатие отнимало бы её у сети и звука
+     * (16.12.2026: iheap_min 3187). */
+    {
+        size_t ifr = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        size_t ibig = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        if (ifr < INT_KEEP || ibig < INT_BIG) {
+            snprintf(why, max, "not enough internal memory for TLS: %u free, largest %u (needs %u and %u)",
+                     (unsigned)ifr, (unsigned)ibig, (unsigned)INT_KEEP, (unsigned)INT_BIG);
+            return 0;
+        }
+    }
+#endif
     if (fr >= need_free && big >= need_big) return 1;
     snprintf(why, max, "not enough memory for TLS: %u free, largest %u "
              "(needs %u and %u)", (unsigned)fr, (unsigned)big,
@@ -312,6 +338,9 @@ static int guarded(int (*fn)(void), size_t need_free, size_t need_big, int tell)
     ESP_LOGI(TAG, "TLS took %u of heap: %u free before, %u at worst",
              (unsigned)(before > low ? before - low : 0), (unsigned)before,
              (unsigned)low);
+    /* запас стека задачи, в которой шла проверка: по нему видно, хватает ли CHECK_STACK */
+    ESP_LOGI(TAG, "stack of %s: %u bytes never used", pcTaskGetName(NULL),
+             (unsigned)uxTaskGetStackHighWaterMark(NULL));
     xSemaphoreGive(busy);
     return r;
 }
@@ -352,7 +381,19 @@ static int on_own_stack(int (*fn)(void), size_t need_free, size_t need_big, uint
         vSemaphoreDelete(j.done);
         return -1;
     }
+    /* Ждём без предела: задача берёт стек вызывающего (j), бросить её нельзя. Зависание
+     * здесь ловит сторож (hangwd.h): срок законной работы -- 20 минут (проверка
+     * манифеста, скачивание образа через TLS). */
+    hangwd_busy(1200);
+    /* Запасной сторож сервера (srvwd, 90 с) о hangwd_busy не знает, а отметки из
+     * задачи updjob он не принимает (srvwd_beat считает только задачу сервера):
+     * скачивание образов по TLS, стирание www и запись ПЛИС дольше 90 с
+     * перезагрузили бы плату на середине. Снимаем его на время работы; первая же
+     * отметка сервера после возврата взведёт снова. Завис updjob -- сработает
+     * hangwd через 1200 с. */
+    srvwd_disarm();
     xSemaphoreTake(j.done, portMAX_DELAY);
+    hangwd_idle();
     vSemaphoreDelete(j.done);
     r = j.r;
     return r;
@@ -360,7 +401,7 @@ static int on_own_stack(int (*fn)(void), size_t need_free, size_t need_big, uint
 
 int update_check(void)
 {
-    return on_own_stack(update_check_in, TLS_PEAK + HEAP_KEEP, CHECK_BIG, 8192) == 0 ? 0 : -1;
+    return on_own_stack(update_check_in, TLS_PEAK + HEAP_KEEP, CHECK_BIG, CHECK_STACK) == 0 ? 0 : -1;
 }
 
 /* Куда класть пришедшее: раздел флеша или память под образ ПЛИС. */
@@ -432,6 +473,7 @@ static int stream_in(const man_part_t *p, sink_fn sink, uint8_t *chunk)
     while (got < p->size) {
         n = esp_http_client_read(c, (char *)chunk, (int)(2048));
         if (n <= 0) break;
+        srvwd_beat();
         if (got + (uint32_t)n > p->size) { ok = 0; break; }
         combo_sha256_update(&sum, chunk, (size_t)n);
         if (sink(got, chunk, (size_t)n) < 0) { ok = 0; break; }
@@ -543,7 +585,7 @@ static int update_apply_in(void)
 
 int update_apply(void)
 {
-    return on_own_stack(update_apply_in, TLS_PEAK + HEAP_KEEP + APPLY_MORE, APPLY_BIG, 10240) == 0 ? 0 : -1;
+    return on_own_stack(update_apply_in, TLS_PEAK + HEAP_KEEP + APPLY_MORE, APPLY_BIG, APPLY_STACK) == 0 ? 0 : -1;
 }
 
 const update_state_t *update_now(void)
@@ -585,8 +627,9 @@ static void on_timer(void *arg)
     (void)arg;
     if (task_alive) return;
     task_alive = 1;
-    /* Стек 6 КБ: рукопожатие mbedtls с проверкой RSA берёт ~4,5 КБ стека. */
-    if (xTaskCreate(scheduled, "update", 6144, NULL, 3, NULL) != pdPASS) {
+    /* Само рукопожатие mbedtls с проверкой RSA берёт ~4,5 КБ стека, а с esp_http_client и журналом выше 6 КБ:
+     * тот же стек, что у проверки по запросу (CHECK_STACK). */
+    if (xTaskCreate(scheduled, "update", CHECK_STACK, NULL, 3, NULL) != pdPASS) {
         task_alive = 0;
         again_in(RETRY_S);
     }

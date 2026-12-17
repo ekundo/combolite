@@ -3,6 +3,7 @@
 #include "http.h"
 #include "sd_put.h"
 #include "serve.h"
+#include "srvwd.h"
 #include "soft.h"
 #include "dav.h"
 
@@ -15,6 +16,7 @@
 #include "auth.h"
 #include "jtag.h"
 #include "xvc.h"
+#include "hangwd.h"
 
 #include <errno.h>
 #include <stdio.h>
@@ -93,13 +95,26 @@ static int body_fits(long n) { (void)n; return 1; }
 
 /* ------------------------------------------------------------- мелочи сокета */
 
+/* Срок на один вызов приёма (17.12.2026). SO_RCVTIMEO (serve.c) -- 5 с на каждый
+ * recv, и клиент, присылающий по байту раз в 4 с, держал бы однопоточный сервер
+ * часами: порт принимает, ответа нет. Куски тела -- до 32 КБ (части заливок,
+ * сектора), минуты на них не нужны. Образ OTA читается кусками по вызову на
+ * кусок, так что общий срок OTA это не ограничивает. */
+#define RD_MAX_S 60
+static uint32_t now_s(void);
+
 static int rd_all(int s, void *buf, size_t n)
 {
     uint8_t *p = buf;
+    uint32_t t0 = now_s();
     while (n) {
-        ssize_t k = recv(s, p, n, 0);
+        ssize_t k;
+        if ((uint32_t)(now_s() - t0) > RD_MAX_S) return -1;
+        k = recv(s, p, n, 0);
         if (k == 0) return -1;
         if (k < 0) { if (errno == EINTR) continue; return -1; }
+        hangwd_progress();
+        srvwd_beat();
         p += k; n -= (size_t)k;
     }
     return 0;
@@ -120,6 +135,7 @@ static int wr_all(int s, const void *buf, size_t n)
         ssize_t k;
         if ((uint32_t)(now_s() - resp_t0) > RESP_MAX_S) k = -1;
         else k = send(s, p, n, 0);
+        if (k > 0) srvwd_beat();
         if (k < 0) {
             if (errno == EINTR) continue;
             /* Недосланное бросить, а не досылать минутами после close:
@@ -128,6 +144,7 @@ static int wr_all(int s, const void *buf, size_t n)
             setsockopt(s, SOL_SOCKET, SO_LINGER, &lg, sizeof lg);
             return -1;
         }
+        hangwd_progress();
         p += k; n -= (size_t)k;
     }
     return 0;
@@ -428,7 +445,7 @@ static void api_text(int s, int keep, int (*make)(char *, size_t),
  * потому такой обмен и допустим.
  */
 static int api_ota(int s, int keep, const http_cfg_t *cfg, const char *path,
-                   const char *signed_path, const char *method,
+                   char *qmark, const char *method,
                    const char *hdr, const char *body, size_t body_have,
                    long body_len)
 {
@@ -439,9 +456,39 @@ static int api_ota(int s, int keep, const http_cfg_t *cfg, const char *path,
     long left = body_len;
     int ok = 1;
 
+    int signed_ota = cfg->auth && auth_on(cfg->auth);
+    uint8_t declared[SHA256_SIZE];
+
     if (body_len <= 0) {
         fail(s, keep, 400, "Bad Request", "empty body");
         return keep ? 0 : -1;
+    }
+    /* Подпись проверяется ДО записи во флеш. Она покрывает sha256 тела, а тело образа идёт потоком в мегабайты, и
+     * проверка после записи оставляла плату без прошивки или без морды для любого узла сети (стирание раздела
+     * www шло до проверки). Поэтому клиент объявляет хеш образа в X-Combo-Sha256 и подписывает запрос по нему;
+     * здесь подпись проверяется по объявленному хешу, а в конце объявленный сверяется с посчитанным на лету. */
+    if (signed_ota) {
+        char dh[SHA256_SIZE * 2 + 8], n[AUTH_NONCE_HEX + 8], q[24], m[SHA256_SIZE * 2 + 8];
+        const char *dv = hdr_val(hdr, body, "X-Combo-Sha256", dh, sizeof dh);
+        int rc;
+        if (!dv || auth_unhex(dv, SHA256_SIZE, declared) < 0) {
+            if (drain(s, body_len, (const uint8_t *)body, body_have) < 0) keep = 0;
+            fail(s, keep, 400, "Bad Request", "X-Combo-Sha256 header required");
+            return keep ? 0 : -1;
+        }
+        if (qmark) *qmark = '?';        /* подпись - по пути с запросом: склеить обратно */
+        rc = auth_check(cfg->auth, now_s(),
+                        hdr_val(hdr, body, "X-Combo-Nonce", n, sizeof n),
+                        hdr_val(hdr, body, "X-Combo-Seq", q, sizeof q),
+                        hdr_val(hdr, body, "X-Combo-Mac", m, sizeof m),
+                        method, path, declared, 0);
+        if (qmark) *qmark = '\0';
+        if (rc != AUTH_OK) {
+            if (drain(s, body_len, (const uint8_t *)body, body_have) < 0) keep = 0;
+            fail(s, keep, rc == AUTH_HELD ? 429 : 401,
+                 rc == AUTH_HELD ? "Too Many Requests" : "Unauthorized", auth_strerror(rc));
+            return keep ? 0 : -1;
+        }
     }
     if (ota_begin(what, (size_t)body_len) < 0) {
         if (drain(s, body_len, (const uint8_t *)body, body_have) < 0) keep = 0;
@@ -470,21 +517,11 @@ static int api_ota(int s, int keep, const http_cfg_t *cfg, const char *path,
     }
     combo_sha256_final(&sum, hash);
 
-    /* Вот теперь подпись — по хешу, посчитанному на лету. */
-    if (ok && cfg->auth && auth_on(cfg->auth)) {
-        char n[AUTH_NONCE_HEX + 8], q[24], m[SHA256_SIZE * 2 + 8];
-        int rc = auth_check(cfg->auth, now_s(),
-                            hdr_val(hdr, body, "X-Combo-Nonce", n, sizeof n),
-                            hdr_val(hdr, body, "X-Combo-Seq", q, sizeof q),
-                            hdr_val(hdr, body, "X-Combo-Mac", m, sizeof m),
-                            method, signed_path, hash, 0);
-        if (rc != AUTH_OK) {
-            ota_finish(0);
-            fail(s, keep, rc == AUTH_HELD ? 429 : 401,
-                 rc == AUTH_HELD ? "Too Many Requests" : "Unauthorized",
-                 auth_strerror(rc));
-            return keep ? 0 : -1;
-        }
+    /* Подпись уже проверена по объявленному хешу: теперь тело обязано дать именно его. */
+    if (ok && signed_ota && !auth_same(hash, declared, SHA256_SIZE)) {
+        ota_finish(0);
+        fail(s, keep, 400, "Bad Request", "body does not match the signed sha256");
+        return keep ? 0 : -1;
     }
 
     if (ota_finish(ok) < 0) {
@@ -693,11 +730,13 @@ static void api_info(int s, int keep, const http_cfg_t *cfg)
      * (8 КБ на весь путь от srv_run), как rev4 32a93f2. */
     enum { BODY = SRV_BUF };
     char *body = (char *)srv_buf;
-    /* 448: к здоровью платы добавилась внутренняя куча (iheap...), а в
+    /* 1400: к здоровью платы добавилась внутренняя куча (iheap...), в
      * last_crash — адрес, задачи и трасса прошлого падения (до 208 знаков,
-     * crashlog.c); обрезанные сведения ломали бы весь JSON. static: сервер
+     * crashlog.c), в hang_info — сводка сторожа зависаний (до 1000 знаков,
+     * hangwd.h), к этому crash_more (до 232 знаков), stk_low и память PSRAM/DMA
+     * (18.12.2026); обрезанные сведения ломали бы весь JSON. static: сервер
      * однопоточный, как и общий буфер выше. */
-    static char sys[448];
+    static char sys[2048];
     uint16_t cc; uint8_t ch, cs;
     int n;
 
@@ -966,6 +1005,12 @@ static int qpath(const char *query, const char *name, char *out, size_t max)
             *w++ = *r;
     }
     *w = '\0';
+    /* Обратная косая для FatFs тоже разделитель, а «//» даёт пустое звено: оба обходили бы сравнения с префиксом
+     * «/fdd/» ниже. Отказ, как у обрезанного пути. */
+    if (strchr(out, '\\') || strstr(out, "//")) return 0;
+    /* FatFs не различает регистр: /FDD/x.fdd - тот же образ под читающим винтом. Приводим префикс к «/fdd», и все
+     * проверки и fold_change (замок винта, забытые файлы дискет) видят его одинаково. */
+    if (!strncasecmp(out, "/fdd", 4) && (out[4] == '/' || !out[4])) memcpy(out, "/fdd", 4);
     return 1;
 }
 
@@ -1201,6 +1246,8 @@ static int __attribute__((noinline)) api_sd_bench(int fd, int keep, const char *
     while (done < total) {
         int64_t a = esp_timer_get_time();
         if (write(f, buf, (size_t)blk) != blk) break;
+        srvwd_beat();
+        hangwd_progress();
         a = esp_timer_get_time() - a;
         if (a > wmax) wmax = (long)a;
         done += blk;
@@ -1215,6 +1262,8 @@ static int __attribute__((noinline)) api_sd_bench(int fd, int keep, const char *
     while (f >= 0 && done < total) {
         int64_t a = esp_timer_get_time();
         if (read(f, buf, (size_t)blk) != blk) break;
+        srvwd_beat();
+        hangwd_progress();
         a = esp_timer_get_time() - a;
         if (a > rmax) rmax = (long)a;
         done += blk;
@@ -1240,6 +1289,10 @@ static int fdd_image_path(const char *p)
     return !strncmp(p, "/fdd/", 5) && !strchr(p + 5, '/') && p[5] != '.' &&
            l > 9 && !strcasecmp(p + l - 4, ".fdd");
 }
+
+/* Карта не отвечает на опрос сторожа (hdd_esp.c, sd_wd_task): запись начинать
+ * не из чего, каждая команда ждала бы таймаута драйвера (5 с) — сразу 503. */
+__attribute__((weak)) int sd_wd_down(void) { return 0; }
 
 typedef struct { const char *a, *b; sdput_req_t *put; long end; int fresh, flush; } fs_op_t;
 static int op_rename(void *c) { fs_op_t *o = c; return rename(o->a, o->b); }
@@ -1283,12 +1336,19 @@ static void __attribute__((noinline)) api_sd_put(int fd, int keep, const char *q
     r.last = strstr(query, "last=1") != 0;
     r.tmp = srv_buf; r.tmp_len = SRV_BUF;
     o.a = full; o.put = &r;
+    if (sd_wd_down()) {
+        sdput_close();
+        fail(fd, keep, 503, "Service Unavailable", "SD card does not answer");
+        return;
+    }
     /* новый образ дискеты в /fdd: винт пересобирает список сразу (norescan=1
      * — морда пересоберёт сама после пачки правок) */
     if (r.off == 0 && fdd_image_path(p) && !strstr(query, "norescan=1") && stat(full, &st) != 0) rescan = 1;
     o.flush = rescan;
+    o.end = SDPUT_BUSY;                 /* fold_change не взял замок: op_put не вызывался */
     if (!strncmp(p, "/fdd/", 5)) fold_change(op_put, &o, 0, 0, rescan);
     else op_put(&o);
+    if (o.end == SDPUT_BUSY) { fail(fd, keep, 503, "Service Unavailable", "card is busy, try again"); return; }
     if (o.end == SDPUT_EXISTS) { fail(fd, keep, 409, "Conflict", "file exists, add overwrite=1"); return; }
     if (o.end == SDPUT_ORDER) { fail(fd, keep, 409, "Conflict", "parts must come in order"); return; }
     if (o.end == SDPUT_OPEN) { fail(fd, keep, 500, "Internal Server Error", "cannot open"); return; }
@@ -1590,9 +1650,9 @@ static void api_screen(int s, int keep, const char *query)
  * и тот же ответ, что у /api/screen?delta=N&v2=1 (первый — целый кадр, дальше "VDL2" с хвостом). Нет круга запрос-ответ,
  * поэтому частота ограничена радио, а не задержкой. Кадр, который не успели отправить, пропускается: дельта берётся
  * от последнего ОТПРАВЛЕННОГО. */
-static struct { int fd; uint32_t since; uint8_t *buf; size_t cap; } strm = { -1, 0, 0, 0 };
+static struct { int fd; uint32_t since; uint8_t *buf; size_t cap; int z; } strm = { -1, 0, 0, 0, 0 };
 
-static int api_screen_stream(int s)
+static int api_screen_stream(int s, const char *query)
 {
     static const char h[] = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n"
                             "Cache-Control: no-store\r\nConnection: close\r\n\r\n";
@@ -1607,6 +1667,7 @@ static int api_screen_stream(int s)
     http_stream_reset();
     strm.fd = s;
     strm.since = 0;
+    strm.z = query && strstr(query, "z=1") != 0;     /* зритель умеет распаковывать (www/vscreen.mjs) */
     return 2;
 }
 
@@ -1625,7 +1686,7 @@ int http_stream_tick(int fd)
     static uint32_t acc_build, acc_send, acc_n, acc_bytes, acc_t0;
     uint32_t t0 = now_ms_();
     f = strm.buf + 4;
-    rc = screen_payload(f, 1, strm.since, 1 | 2, &n);
+    rc = screen_payload(f, 1, strm.since, 1 | 2 | (strm.z ? 4 : 0), &n);
     if (rc == -3) { http_stream_dbg[6]++; return 0; }                 /* нового кадра нет */
     if (rc == -1) return -1;
     if (rc != 0) { strm.since = 0; return 0; }   /* снимок не вышел: начать с целого кадра */
@@ -2164,7 +2225,7 @@ static int dispatch(int fd, int keep, const http_cfg_t *cfg,
         api_fpga_flash(fd, keep, query);
         return keep ? 0 : -1;
     }
-    if (!strcmp(path, "/api/screen/stream") && !strcmp(line, "GET")) return api_screen_stream(fd);
+    if (!strcmp(path, "/api/screen/stream") && !strcmp(line, "GET")) return api_screen_stream(fd, query);
     if (!strcmp(path, "/api/screen") && !strcmp(line, "GET")) {
         api_screen(fd, keep, query);
         return keep ? 0 : -1;
@@ -2390,8 +2451,8 @@ int http_request(int fd, const http_cfg_t *cfg)
 {
     /* static: цикл сервера однопоточный (serve.c), http_request не вложен сам в себя. На стеке главной задачи эти
      * ~2,4 КБ делали кадр 3,6 КБ, и с -O2 запись по WebDAV переполняла 8 КБ (16.12.2026). */
-    static char hdr[HDR_MAX + 1], signed_path[PATH_MAX_ + 64];
-    char *body, *line, *path, *query, *ver;
+    static char hdr[HDR_MAX + 1];
+    char *body, *line, *path, *query, *qmark, *ver;
     uint8_t body_hash[SHA256_SIZE], *bodybuf = 0;
     size_t got = 0, body_have = 0;
     long body_len = 0;
@@ -2400,9 +2461,15 @@ int http_request(int fd, const http_cfg_t *cfg)
     /* Заголовок читаем до пустой строки. Соединение может молчать — браузер
      * открывает их впрок, — поэтому на приёме стоит таймаут, выставленный
      * вызывающим: без него одно такое соединение застопорило бы весь цикл. */
+    {   uint32_t h0 = now_s();
     for (;;) {
-        ssize_t k = recv(fd, hdr + got, HDR_MAX - got, 0);
+        ssize_t k;
+        /* Заголовок целиком -- за 20 с: по байту раз в 4 с он читался бы
+         * два часа (HDR_MAX 2048), и сервер всё это время молчал. */
+        if ((uint32_t)(now_s() - h0) > 20) return -1;
+        k = recv(fd, hdr + got, HDR_MAX - got, 0);
         if (k <= 0) return -1;
+        hangwd_progress();
         got += (size_t)k;
         hdr[got] = '\0';
         if (strstr(hdr, "\r\n\r\n")) break;
@@ -2410,6 +2477,7 @@ int http_request(int fd, const http_cfg_t *cfg)
             fail(fd, 0, 431, "Request Header Fields Too Large", "request header too large");
             return -1;
         }
+    }
     }
     resp_t0 = now_s();              /* срок ответа (wr_all) — и для 304 без say */
     body = strstr(hdr, "\r\n\r\n") + 4;
@@ -2438,12 +2506,17 @@ int http_request(int fd, const http_cfg_t *cfg)
     /* HTTP/1.0 держать соединение не просит, если только не сказал явно. */
     if (!strncmp(ver, "HTTP/1.0", 8)) keep = 0;
 
-    /* Путь с запросом целиком — его покрывает подпись, поэтому копия снимается
-     * ДО разделения: иначе «?count=64» можно было бы подменить безнаказанно. */
-    snprintf(signed_path, sizeof signed_path, "%s", path);
+    srvwd_what(line, path);             /* что делал сервер, если он встанет (srvwd.h) */
 
+    /* Путь с запросом целиком — его покрывает подпись, иначе «?count=64» можно
+     * было бы подменить безнаказанно. Разделяем на месте и помним, где стоял
+     * «?»: на время проверки подписи его возвращают (check_sig). Копия в
+     * буфере до 320 знаков, как было, обрезала длинный путь, и подпись
+     * честного запроса с кириллицей в имени (6 знаков на букву) не сходилась. */
     query = strchr(path, '?');
+    qmark = query;
     if (query) *query++ = '\0';
+    hangwd_request(line, path);     /* что делает сервер: в сводке сторожа зависаний (hangwd.h) */
 
     /* WebDAV к SD-карте (dav.h): свой вход по Basic, мимо подписи — клиенты
      * WebDAV её не умеют. Пускает только в /dav, ни в один вызов платы. */
@@ -2481,7 +2554,7 @@ int http_request(int fd, const http_cfg_t *cfg)
      * остаётся невостребованным, будто ничего и не было. */
     if (!strncmp(path, "/api/ota", 8) && !strcmp(line, "POST")) {
         sdput_close();                  /* после OTA — перезапуск */
-        return api_ota(fd, keep, cfg, path, signed_path, line,
+        return api_ota(fd, keep, cfg, path, qmark, line,
                        hdr, body, body_have, body_len);
     }
 
@@ -2523,11 +2596,14 @@ int http_request(int fd, const http_cfg_t *cfg)
         /* Повтор безразличен везде, кроме сброса привода: там он не действие
          * над данными, а рывок железа. Ему нужна уже заведённая сессия. */
         int need = !strcmp(path, "/api/reset") || !strcmp(path, "/api/unlock");
-        int rc = auth_check(cfg->auth, now_s(),
-                            hdr_val(hdr, body, "X-Combo-Nonce", n, sizeof n),
-                            hdr_val(hdr, body, "X-Combo-Seq", q, sizeof q),
-                            hdr_val(hdr, body, "X-Combo-Mac", m, sizeof m),
-                            line, signed_path, body_hash, need);
+        int rc;
+        if (qmark) *qmark = '?';
+        rc = auth_check(cfg->auth, now_s(),
+                        hdr_val(hdr, body, "X-Combo-Nonce", n, sizeof n),
+                        hdr_val(hdr, body, "X-Combo-Seq", q, sizeof q),
+                        hdr_val(hdr, body, "X-Combo-Mac", m, sizeof m),
+                        line, path, body_hash, need);
+        if (qmark) *qmark = '\0';
         if (rc != AUTH_OK) {
             free(bodybuf);
             snprintf(msg, sizeof msg, "%s", auth_strerror(rc));
@@ -2539,7 +2615,13 @@ int http_request(int fd, const http_cfg_t *cfg)
 
     if (!hdr_val(hdr, body, "If-None-Match", req_inm, sizeof req_inm)) req_inm[0] = '\0';
     {
-        int r = dispatch(fd, keep, cfg, line, path, query, bodybuf, body_len);
+        int r;
+        /* Законно долгие вызовы без обмена по сети: прошивка ПЛИС (стирание и запись
+         * флеша кристалла) и ручные операции JTAG. Срок конечный (hangwd.h). */
+        int slow = !strcmp(path, "/api/fpga/flash") || !strncmp(path, "/api/jtag/", 10);
+        if (slow) { hangwd_busy(420); srvwd_disarm(); }     /* запасной сторож (90 с) о busy не знает */
+        r = dispatch(fd, keep, cfg, line, path, query, bodybuf, body_len);
+        if (slow) hangwd_idle();
         free(bodybuf);
         return r;
     }

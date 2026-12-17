@@ -1,5 +1,6 @@
 /* Проигрыватель PCM rev5 — без платы (pcm_play.h). */
 #include "pcm_play.h"
+#include "pcm_src.h"
 #ifdef ESP_PLATFORM
 #include "esp_timer.h"
 #define NOW_US() esp_timer_get_time()
@@ -438,7 +439,7 @@ static int fx_at(const voice_t *v, long long f)
     j = i % len;
     s0 = sample(v->k, j);
     s1 = i + 1 < total ? sample(v->k, (j + 1) % len) : 0;
-    x = (s0 << 8) + (int)(((long long)(s1 - s0) * (p & 0xFFFF)) >> 8);
+    x = s0 * 256 + (int)(((long long)(s1 - s0) * (p & 0xFFFF)) >> 8);
     /* края — плавные: сэмпл может начинаться и кончаться не с нуля */
     end = (((long long)total << 16) - p) / v->step;         /* кадров до конца */
     edge = FX_EDGE;
@@ -649,7 +650,10 @@ void pcm_command(int cmd)
 /* Пустить открытый источник (rc — как открылся). */
 static void start(int rc, int lp)
 {
-    if (rc != 0 || src.rate <= 0 || (src.ch != 1 && src.ch != 2) || bufs_get() < 0) {
+    /* Частота из заголовка файла - что угодно (WAV: 32 разряда): шаг step при
+     * 2 ГГц - 48000 кадров источника на каждый кадр выхода, блок кольца
+     * считался бы секундами и сторож задач перезагрузил бы плату. */
+    if (rc != 0 || src.rate <= 0 || src.rate > PCM_RATE_MAX || (src.ch != 1 && src.ch != 2) || bufs_get() < 0) {
         if (src.close) src.close(&src);
         if (st != S_IDLE && !gm) stop_music();
         err = 1;
@@ -725,7 +729,7 @@ static void slot_free(int k)
     fx_kill_slot(k);
     free(slot[k].d);
     stage_drop(k);
-    if (slot[k].f) fclose(slot[k].f);
+    if (slot[k].f) { pcm_io_forget(slot[k].f); fclose(slot[k].f); }
     xc_drop(k);
     if (slot[k].ci) { free(CS(k)->crc); memset(CS(k), 0, sizeof *CS(k)); slot[k].ci = 0; }
     slot[k].d = 0; slot[k].f = 0; slot[k].len = slot[k].cap = slot[k].size = 0;
@@ -910,10 +914,12 @@ static void crc_mark(int k, long i)
 }
 
 /* Кусок fst (n байт с len) — целый кусок таблицы: по границе FSTAGE и
- * длиной FSTAGE или до конца ячейки. */
+ * длиной FSTAGE или до конца ячейки. Только внутри объявленной длины: таблица
+ * заведена на size / FSTAGE кусков, а игра может дописывать и дальше (02h не
+ * сверяет с 0Ah) - индекс за ее концом был бы записью за массивом. */
 static int crc_whole(int k, int n)
 {
-    return CS(k)->crc && slot[k].len % FSTAGE == 0
+    return CS(k)->crc && slot[k].len % FSTAGE == 0 && slot[k].len + n <= slot[k].size
         && (n == FSTAGE || slot[k].len + n == slot[k].size);
 }
 

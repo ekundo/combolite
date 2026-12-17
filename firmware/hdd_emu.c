@@ -284,6 +284,7 @@ static int serve(const uint8_t *r)
 int hdd_emu_start(const hdd_disk_t *d)
 {
     disk = d;
+    pre_ok = 0;                         /* образ мог смениться (пересборка папки дискет): упреждённый сектор — старый */
     cur_heads = d->heads;
     cur_spt = d->spt;
     if (!(combo_status() & ST_ALIVE)) return -1;

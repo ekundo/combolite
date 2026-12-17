@@ -24,8 +24,9 @@
 #ifdef ESP_PLATFORM
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
+#include "hangwd.h"
 static SemaphoreHandle_t mtx;           /* создаётся в ataf_open, до задач */
-#define LOCK()   xSemaphoreTakeRecursive(mtx, portMAX_DELAY)
+#define LOCK()   HANGWD_TAKE_R(mtx, "ataf")
 #define UNLOCK() xSemaphoreGiveRecursive(mtx)
 #else
 #define LOCK()   do { } while (0)
@@ -124,7 +125,7 @@ int ataf_open(const char *path, int read_only)
     long size;
 
 #ifdef ESP_PLATFORM
-    if (!mtx) mtx = xSemaphoreCreateRecursiveMutex();
+    if (!mtx) { mtx = xSemaphoreCreateRecursiveMutex(); hangwd_lock_register("ataf", mtx); }
 #endif
     img = fopen(path, read_only ? "rb" : "r+b");
     if (!img) return errno ? errno : EIO;
@@ -146,7 +147,7 @@ int ataf_open(const char *path, int read_only)
 int ataf_open_folder(const char *dir, const char *sys)
 {
 #ifdef ESP_PLATFORM
-    if (!mtx) mtx = xSemaphoreCreateRecursiveMutex();
+    if (!mtx) { mtx = xSemaphoreCreateRecursiveMutex(); hangwd_lock_register("ataf", mtx); }
 #endif
     ataf_close();
     if (hfold_open(dir, sys) != 0) return ENOENT;

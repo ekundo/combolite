@@ -94,6 +94,7 @@
 #include <stdio.h>
 
 #define PCM_RATE      44092             /* 50 МГц / 1134 (hdl/pcm.v, DIV) */
+#define PCM_RATE_MAX  384000            /* частота источника, выше - не звук (start) */
 #define PCM_BLK       512               /* байт в блоке кольца */
 #define PCM_FRAMES    (PCM_BLK / 2 - 1) /* отсчётов в блоке: первая пара байт — сдвиги */
 #define PCM_SHIFT_MAX 4                 /* до 12 бит на тихом блоке */

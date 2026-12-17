@@ -34,6 +34,7 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "esp_heap_caps.h"
 
@@ -59,6 +60,9 @@ static const char *TAG = "vfd";
 #define WR_SYMS   8192                      /* символов RMT на сектор: ~6000 импульсов */
 
 static FILE *img;
+/* img закрывает и открывает заново vfd_start/vfd_stop из задачи HTTP или vchan (смена настроек), пока vfd_task читает
+ * и пишет через него: без замка fread шёл по уже освобождённому FILE и дескриптору FatFs (аудит падений 18.12.2026). */
+static SemaphoreHandle_t img_mx;
 static char  img_path[96];
 static int   img_ro;
 static volatile int cyl, cur_cyl = -1, cur_side = -1;
@@ -94,7 +98,9 @@ static void swap_pairs(uint8_t *p)
 static void build(int c, int s, uint8_t *out)
 {
     size_t got = 0;
+    xSemaphoreTake(img_mx, portMAX_DELAY);
     if (img && fseek(img, (long)(c * 2 + s) * TRACK, SEEK_SET) == 0) got = fread(track, 1, TRACK, img);
+    xSemaphoreGive(img_mx);
     if (got < TRACK) memset(track + got, 0xE5, TRACK - got);
     mfm_track(track, c, s, out);
     swap_pairs(out);
@@ -178,13 +184,22 @@ static void take_write(size_t n)
     k = to_gaps(n, gaps);
     rc = mfm_decode_data(gaps, k, data);
     if (rc != 0) { ESP_LOGW(TAG, "write on %d/%d not decoded (%d, %d pulses)", cur_cyl, cur_side, rc, k); return; }
-    if (img_ro || !img) { ESP_LOGW(TAG, "write to a read-only image dropped"); return; }
+    xSemaphoreTake(img_mx, portMAX_DELAY);
+    if (img_ro || !img) {
+        xSemaphoreGive(img_mx);
+        ESP_LOGW(TAG, "write to a read-only image dropped");
+        return;
+    }
     if (fseek(img, (long)((cur_cyl * 2 + cur_side) * TRACK + (best - 1) * MFM_SECLEN), SEEK_SET) == 0 &&
         fwrite(data, 1, MFM_SECLEN, img) == MFM_SECLEN) {
         fflush(img);
+        xSemaphoreGive(img_mx);
         cur_cyl = -1;                           /* поток — собрать заново */
         ESP_LOGI(TAG, "sector %d/%d/%d written", cyl, cur_side, best);
-    } else ESP_LOGE(TAG, "card write failed");
+    } else {
+        xSemaphoreGive(img_mx);
+        ESP_LOGE(TAG, "card write failed");
+    }
 }
 
 /* -------------------------------------------------------------- задача */
@@ -207,6 +222,8 @@ static void vfd_task(void *arg)
 
 int vfd_start(const char *path, int read_only)
 {
+    if (!img_mx) img_mx = xSemaphoreCreateMutex();
+    if (!img_mx) return -1;
     if (!buf[0]) buf[0] = heap_caps_malloc(MFM_BYTES, MALLOC_CAP_DMA);
     if (!buf[1]) buf[1] = heap_caps_malloc(MFM_BYTES, MALLOC_CAP_DMA);
     if (!syms) syms = heap_caps_malloc(WR_SYMS * sizeof *syms, MALLOC_CAP_DMA);
@@ -219,16 +236,23 @@ int vfd_start(const char *path, int read_only)
         ESP_LOGE(TAG, "no memory for the track buffers");
         return -1;
     }
+    xSemaphoreTake(img_mx, portMAX_DELAY);
     if (img) fclose(img);
+    img = 0;
     snprintf(img_path, sizeof img_path, "%s", path);
-    img = fopen(path, read_only ? "rb" : "r+b");
-    img_ro = read_only || !img;
-    if (!img) img = fopen(path, "rb");
+    {
+        FILE *f = fopen(path, read_only ? "rb" : "r+b");
+        img_ro = read_only || !f;
+        if (!f) f = fopen(path, "rb");
+        img = f;
+    }
+    xSemaphoreGive(img_mx);
     if (!img) { ESP_LOGW(TAG, "%s: no image", path); return -1; }
     cur_cyl = -1;
 
     if (task) {                                 /* уже идёт — сменили образ */
         gpio_set_level(PIN_WPT, img_ro);
+        gpio_set_level(PIN_RDY, 1);             /* vfd_stop его опустил: без этого после «выкл — вкл» привод остался бы не готов */
         return 0;
     }
     {
@@ -288,8 +312,10 @@ int vfd_start(const char *path, int read_only)
 
 void vfd_stop(void)
 {
+    if (img_mx) xSemaphoreTake(img_mx, portMAX_DELAY);
     if (img) fclose(img);
     img = 0;
+    if (img_mx) xSemaphoreGive(img_mx);
     gpio_set_level(PIN_RDY, 0);
 }
 

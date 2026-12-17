@@ -8,12 +8,14 @@
 #include "net.h"
 #include "ata.h"
 #include "serve.h"
+#include "hangwd.h"
 
 typedef char run_fits_srv_buf[ATA_RUN * ATA_SECTOR <= SRV_BUF ? 1 : -1];
 
 #include <errno.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -65,13 +67,27 @@ static uint16_t get16(const uint8_t *p) { return (uint16_t)((p[0] << 8) | p[1]);
 static uint32_t get32(const uint8_t *p) { return ((uint32_t)get16(p) << 16) | get16(p + 2); }
 static uint64_t get64(const uint8_t *p) { return ((uint64_t)get32(p) << 32) | get32(p + 4); }
 
+/* Срок на один вызов приёма (17.12.2026), как RD_MAX_S в http.c: запрос NBD --
+ * до 128 КБ, и клиент по байту раз в 4 с держал бы сервер часами. Молчание
+ * между запросами сюда не попадает (его ловит poll в serve.c). */
+static long mono_s(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long)ts.tv_sec;
+}
+
 static int rd_all(int s, void *buf, size_t n)
 {
     uint8_t *p = buf;
+    long t0 = mono_s();
     while (n) {
-        ssize_t k = recv(s, p, n, 0);
+        ssize_t k;
+        if (mono_s() - t0 > 60) return -1;
+        k = recv(s, p, n, 0);
         if (k == 0) return -1;
         if (k < 0) { if (errno == EINTR) continue; return -1; }
+        hangwd_progress();
         p += k; n -= (size_t)k;
     }
     return 0;
@@ -83,6 +99,7 @@ static int wr_all(int s, const void *buf, size_t n)
     while (n) {
         ssize_t k = send(s, p, n, 0);
         if (k < 0) { if (errno == EINTR) continue; return -1; }
+        hangwd_progress();
         p += k; n -= (size_t)k;
     }
     return 0;

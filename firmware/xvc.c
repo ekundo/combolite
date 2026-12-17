@@ -84,10 +84,14 @@ int xvc_session(int fd, const jtag_io *io, long *shifts)
             if (rd_all(fd, cmd, 4) < 0 || memcmp(cmd, "ift:", 4)) break;
             if (rd_all(fd, nb, 4) < 0) break;
             bits = le32(nb);
-            bytes = (bits + 7) / 8;
             /* Больше, чем объявили в getinfo, честный клиент не пришлёт.
-             * Пришёл — поток разъехался, и дальше всё было бы мусором. */
-            if (bytes > XVC_MAX) break;
+             * Пришёл — поток разъехался, и дальше всё было бы мусором. Биты
+             * сравниваются ДО перевода в байты: (bits + 7) / 8 в 32 разрядах для
+             * 0xFFFFFFF9 и выше давало 0 байт, проверка проходила, а цикл по
+             * битам шёл до четырёх миллиардов, записывая в tdo_buf далеко за
+             * кучей. */
+            if (bits > (uint32_t)XVC_MAX * 8) break;
+            bytes = (bits + 7) / 8;
             if (rd_all(fd, tms_buf, bytes) < 0) break;
             if (rd_all(fd, tdi_buf, bytes) < 0) break;
             memset(tdo_buf, 0, bytes);

@@ -248,6 +248,32 @@ static void sync_page(int k, int all)
     if (n) combo_blit_marks(rows, (size_t)n);
 }
 
+/* Бит 0 журнала ставит не только сброс машины, но и запись программы в D4h со сброшенным разрядом 5 (сброс мыши
+ * KTSerg: OUT D4h,FFh), поэтому по нему нельзя безусловно слать STOP: живая программа потеряла бы слой (найдено агентом
+ * 17.12.2026, подтверждено на плате). Вместо этого следим за заголовком кольца: после сброса машины в квазидиске
+ * появляется другой образ, и ядро прошлого сеанса читает из него «курсор» (байты 7..13): случайные байты выглядели как
+ * «курсор есть, ресурс 0», и поверх слоя рисовался атлас знаков прошлой программы (мелькание при загрузке SETUP после
+ * TEST.COM). Версия ядра в байте 6 заголовка пишется по INIT; пока она на месте, заголовок наш, и сеанс жив (в том числе
+ * после сброса мыши). Исчезла: слать STOP. Окно слежения 8 с после бита: образ подменяют в первую секунду-две. */
+static volatile uint32_t guard_until;           /* тик, до которого следим; 0 - не следим */
+
+void blit_machine_reset(void)
+{
+    uint32_t t = (uint32_t)xTaskGetTickCount() + pdMS_TO_TICKS(8000);
+    guard_until = t ? t : 1;
+}
+
+static void session_guard(void)
+{
+    uint8_t v;
+    uint32_t g = guard_until;
+    if (!g) return;
+    if ((int32_t)((uint32_t)xTaskGetTickCount() - g) >= 0) { guard_until = 0; return; }
+    if (!ctx.active) { guard_until = 0; return; }
+    kd_read(0, ctx.page, (uint16_t)(ctx.base + BLIT_H_VER), 1, &v);
+    if (v != BLIT_VERSION) { blit_mbox(&ctx, 0xFF); guard_until = 0; }      /* заголовок чужой: STOP */
+}
+
 /* ------------------------------------------------------------ задача */
 static void step(void)
 {
@@ -265,8 +291,26 @@ static void step(void)
         if (have) b = mbq[mb_tail++ % sizeof mbq];
         portEXIT_CRITICAL(&qlock);
         if (!have) break;
+        /* Новый сеанс (INIT) начинается с прозрачного слоя, что бы ни показывала прошлая программа: страница, оставшаяся
+         * в PSRAM и у ПЛИС, показывалась бы поверх экрана, как только программа включит слой (OUT 3Fh,04h). Страницу
+         * очищаем и выгружаем ДО INIT: ответ ядра (версия в заголовке) для программы означает «слой можно включать», и
+         * выгрузка 128 блоков, начатая после ответа, шла бы на глазах (старые строки стирались бы сверху вниз). 17.12.2026 */
+        if ((b & 0xf0) == 0x90) {
+            int p, i;
+            for (p = 0; p < 2; p++) {
+                memset(ctx.page_out[p], 0, 256 * BLIT_ROW_BYTES);       /* нули: прозрачно (gen_row) */
+                memset(ctx.odirty[p], 0xff, 32);
+                memset(ctx.stale[p], 0xff, 32);
+            }
+            for (i = 0; i < 32; i++) ctx.cv_dirty[i] = 0xff;
+            guard_until = 0;
+            resync = 0;
+            sync_page(blit_shown(&ctx), 1);
+            vTaskDelay(pdMS_TO_TICKS(80));      /* ПЛИС пересводит помеченные строки по кадрам: три кадра, и только потом версия */
+        }
         blit_mbox(&ctx, b);
     }
+    session_guard();
     kd_sync(0);                         /* и без новых команд: кэш не копит старое */
 
     if (fr) {
@@ -324,6 +368,8 @@ void blit_kd_blocks(uint16_t v)           /* из kvaz_poll_dirty (hdd_esp.c) */
 }
 
 void blit_fpga_reset(void) { resync = 1; }
+
+
 
 void blit_start(void)
 {

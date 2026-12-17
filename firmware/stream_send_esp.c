@@ -18,27 +18,43 @@ static const char *TAG = "stream";
 
 #define QN 16                         /* кадров в очереди: рывок Wi-Fi до ~300 мс не теряет кадры (16.12.2026: с одним в полёте 31 из 50 к/с) */
 static SemaphoreHandle_t go;
-static struct { uint8_t *buf; size_t cap, len; } q[QN];
+static struct { uint8_t *buf; size_t cap, len; int fd; } q[QN];
 static volatile unsigned qh, qt;          /* qh — куда кладёт цикл сервера, qt — откуда берёт задача отправки */
+static volatile unsigned gen;             /* эпоха: сброс очереди (зритель ушёл или пришёл новый) её меняет */
 static int sock = -1;
 static volatile int failed, sending;
+/* qt и gen меняются под этим замком: прежде сброс писал qt = qh прямо из цикла сервера, пока задача отправки сидела в
+ * send() (SO_SNDTIMEO 5 с, а ждали её 100 мс), и её следующий qt++ уводил qt за qh. Тогда «qt != qh» держалось ещё
+ * 4 млрд витков: задача крутилась без единого вызова планировщика (сторож IDLE) и слала старые кадры в чужой,
+ * занятый заново дескриптор (18.12.2026, аудит падений). */
+static portMUX_TYPE ql = portMUX_INITIALIZER_UNLOCKED;
 
 static void send_task(void *arg)
 {
     (void)arg;
     for (;;) {
         xSemaphoreTake(go, portMAX_DELAY);
-        while (qt != qh) {
-            const uint8_t *p = q[qt % QN].buf;
-            size_t n = q[qt % QN].len;
+        for (;;) {
+            const uint8_t *p;
+            size_t n;
+            unsigned g;
+            int fd;
+
+            portENTER_CRITICAL(&ql);
+            if (qt == qh) { portEXIT_CRITICAL(&ql); break; }
+            g = gen;
+            p = q[qt % QN].buf; n = q[qt % QN].len; fd = q[qt % QN].fd;
             sending = 1;
-            while (n && !failed) {
-                ssize_t k = send(sock, p, n, 0);
+            portEXIT_CRITICAL(&ql);
+            while (n && !failed && g == gen) {
+                ssize_t k = send(fd, p, n, 0);
                 if (k < 0) { if (errno == EINTR) continue; failed = 1; break; }
                 p += k; n -= (size_t)k;
             }
-            qt++;
+            portENTER_CRITICAL(&ql);
+            if (g == gen) qt++;               /* иначе очередь уже сброшена, qt не трогать */
             sending = 0;
+            portEXIT_CRITICAL(&ql);
         }
     }
 }
@@ -63,21 +79,41 @@ int http_stream_post(int fd, const uint8_t *data, size_t n)
         q[i].buf = nb; q[i].cap = n + 1024;
     }
     memcpy(q[i].buf, data, n);
-    q[i].len = n; sock = fd;
+    q[i].len = n; q[i].fd = fd; sock = fd;
+    portENTER_CRITICAL(&ql);
     qh++;
+    portEXIT_CRITICAL(&ql);
     xSemaphoreGive(go);
     return 0;
 }
 
+/* Очередь выбросить и отправку, если она идёт, оборвать: sending и gen — под замком, qt трогает только задача
+ * отправки (при смене эпохи — никто). */
+static void flush(void)
+{
+    portENTER_CRITICAL(&ql);
+    gen++;
+    qt = qh;
+    portEXIT_CRITICAL(&ql);
+}
+
 /* зритель ушёл (до закрытия сокета): отправку остановить, очередь выбросить. Иначе задача досылала бы кадр в уже
- * закрытый и, возможно, занятый заново дескриптор. */
+ * закрытый и, возможно, занятый заново дескриптор. send() в задаче может ждать до 5 с (SO_SNDTIMEO): shutdown будит
+ * его ошибкой сразу, и сокет закрывается, когда задача уже из send вышла. */
 void http_stream_quiesce(void)
 {
     int i;
     failed = 1;
-    for (i = 0; i < 100 && sending; i++) vTaskDelay(1);
-    qt = qh;
+    flush();
+    if (sending && sock >= 0) shutdown(sock, SHUT_RDWR);
+    for (i = 0; i < 200 && sending; i++) vTaskDelay(1);
+    if (sending) ESP_LOGW(TAG, "send task did not leave send() in 200 ms");
 }
 
-/* новый зритель: очередь пуста, отказ снят */
-void http_stream_reset(void) { qt = qh; failed = 0; }
+/* новый зритель: очередь пуста, отказ снят. Прошлый зритель мог уйти без quiesce (первый запуск), и тогда
+ * отправка не идёт. */
+void http_stream_reset(void)
+{
+    flush();
+    failed = 0;
+}

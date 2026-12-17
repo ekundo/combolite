@@ -19,6 +19,11 @@ int kvaz_fill(FILE *f, uint32_t base, uint32_t len, void (*tick)(void));
  * прочитано и записано. */
 int kvaz_dump(FILE *f, uint32_t base, uint32_t len);
 
+/* Зовётся после каждого сектора kvaz_fill и kvaz_dump (может быть нулём): на
+ * плате это отметка сторожа сервера (srvwd.h) — образ на медленной карте
+ * пишется десятки секунд, а сервер за это время не молчит. */
+extern void (*kvaz_progress)(void);
+
 /* То же через память: настройка платы с «Вектора» (setup_enter в hdd_esp.c)
  * прячет квазидиск в PSRAM и возвращает. len кратна COMBO_SECTOR (512). */
 int kvaz_fill_mem(const uint8_t *src, uint32_t base, uint32_t len, void (*tick)(void));

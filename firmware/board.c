@@ -255,6 +255,11 @@ int board_loader(int what)
  * BOOT_POWER ВВОД с клавиатуры ведёт в ПЗУ. */
 int board_release_vvod(void)
 {
+    /* kd_req в ПЛИС (hdl/top.v) гасит только команда клавишам 0x4B, а команда загрузчика 0x4C его не трогает:
+     * без этого ESP на следующем же такте видела бы «ВВОД узнан» снова и лила квазидиск по кругу, пока не
+     * отпустят клавиши (17.12.2026, одно нажатие ВВОД+БЛК дало цикл перезаливок через 0,45 с). Отпускаем ВВОД
+     * явно; загрузчик после этого делает то же, что делал: ПЗУ успевает начать, потом СБР платы. */
+    if (cur.boot == BOOT_VVOD) board_keys(KEY_RELEASE);
     if (cur.boot == BOOT_VVOD && board_loader(LOADER_BOOT) == 0) {
         keys_cmd_ms = link_ms();
         return 1;
@@ -447,7 +452,8 @@ int board_snap_track(void)
 /* Строки из снимка trk.par: блоками по 512 байт (четыре строки памяти) в
  * порядке показа, как screen_ps, — луч следующего кадра той же чётности идёт
  * за нами тем же порядком. */
-uint32_t board_delta_prof[8];       /* мс суммарно: отпустить замок, board_ps_fn, взять замок; блоков */
+uint32_t board_delta_prof[10];      /* мс суммарно: отпустить замок, board_ps_fn, взять замок; блоков; разница строк; сбор отрезков; склейка;
+                                     * 7 сжатие, 8 весь delta_build, 9 весь board_screen_delta2 */
 uint32_t board_delta_dbg[10];       /* 0 блоков в последней сборке, 1 сборок с отказом, 2 full последней, 3 s2-hw при отказе, 4 since, 5 trk.seq, 6 слежение<0, 7 успехов */
 /* База для прямоугольников (VDL2): строки памяти, какими их знает браузер после последнего ответа, и номер того
  * ответа. Дельта-прямоугольниками отдаётся только тому, кто просит ровно с него (один зритель); остальным — строки. */
@@ -639,10 +645,54 @@ static int delta_build(uint8_t *out, uint32_t since, size_t *len, int v2)
 
 int board_screen_delta(uint8_t *out, uint32_t since, size_t *len) { return board_screen_delta2(out, since, len, 0); }
 
+/* СЖАТИЕ КАДРА (flags & 4): всё после 12-байтного заголовка VDL1/VDL2 кодируется PackBits (байт c < 128 -- c + 1
+ * байт как есть, c >= 128 -- следующий байт повторить c - 126 раз) и ставится после двух слов: длина до и после
+ * сжатия (32 бит, младший первым); байт 6 заголовка = 1. Хвост ответа (палитра, бордюр) к кадру добавляет
+ * вызывающий, и он остаётся несжатым. Смена сцены (весь экран за кадр) на записи реальной игры -- 26% от 32 КБ в
+ * среднем, 47% в худшем (16.12.2026); сжимаем, только если стало меньше 90%. Декодер -- www/vscreen.mjs. */
+static size_t packbits(const uint8_t *src, size_t n, uint8_t *dst, size_t cap)
+{
+    size_t i = 0, o = 0;
+    while (i < n) {
+        size_t j = i + 1;
+        while (j < n && j - i < 129 && src[j] == src[i]) j++;
+        if (j - i >= 3) {
+            if (o + 2 > cap) return 0;
+            dst[o++] = (uint8_t)(126 + (j - i)); dst[o++] = src[i];
+            i = j;
+        } else {
+            size_t k = i;
+            while (k < n && k - i < 128 && !(k + 2 < n && src[k] == src[k + 1] && src[k] == src[k + 2])) k++;
+            if (k == i) k++;
+            if (o + 1 + (k - i) > cap) return 0;
+            dst[o++] = (uint8_t)(k - i - 1);
+            memcpy(dst + o, src + i, k - i); o += k - i;
+            i = k;
+        }
+    }
+    return o;
+}
+
+static void frame_compress(uint8_t *out, size_t *len)
+{
+    static uint8_t *tmp;
+    size_t raw = *len - 12, c;
+    if (*len <= 12 + 64) return;
+    if (!tmp && !(tmp = malloc(SCR_DELTA_MAX))) return;
+    c = packbits(out + 12, raw, tmp, raw * 9 / 10);
+    if (!c) return;
+    memcpy(out + 20, tmp, c);
+    out[12] = (uint8_t)raw; out[13] = (uint8_t)(raw >> 8); out[14] = (uint8_t)(raw >> 16); out[15] = (uint8_t)(raw >> 24);
+    out[16] = (uint8_t)c; out[17] = (uint8_t)(c >> 8); out[18] = (uint8_t)(c >> 16); out[19] = (uint8_t)(c >> 24);
+    out[6] = 1;
+    *len = 20 + c;
+}
+
 int board_screen_delta2(uint8_t *out, uint32_t since, size_t *len, int flags)
 {
     int tries, rc, v2 = flags & 1, tries_max = (flags & 2) ? 1 : 60;
 
+    uint32_t tcall = link_ms();
     if (!board_snap_present()) return -1;
     trk.used_ms = link_ms();
     /* Свежий кадр: только что взятый (с его конца до перезаписи — 22 мс) или
@@ -653,9 +703,11 @@ int board_screen_delta2(uint8_t *out, uint32_t since, size_t *len, int flags)
         if (rc < 0) { board_delta_dbg[6]++; ps_lock(0); return -2; }
         board_delta_dbg[4] = since; board_delta_dbg[5] = trk.seq;
         if (trk.seq && trk.seq != since && (rc == 1 || link_ms() - trk.at_ms <= 8)) {
-            { uint32_t tb = link_ms(); rc = delta_build(out, since, len, v2); board_delta_dbg[9] = link_ms() - tb; }
+            { uint32_t tb = link_ms(); rc = delta_build(out, since, len, v2); board_delta_dbg[9] = link_ms() - tb; board_delta_prof[8] += board_delta_dbg[9]; }
             ps_lock(0);
             if (rc < 0) board_delta_dbg[1]++; else board_delta_dbg[7]++;
+            if (rc == 0 && (flags & 4)) { uint32_t tc = link_ms(); frame_compress(out, len); board_delta_prof[7] += link_ms() - tc; }
+            board_delta_prof[9] += link_ms() - tcall;
             return rc;
         }
         ps_lock(0);
@@ -928,8 +980,9 @@ int board_json(char *out, int max)
         tf(d5[4] & 0x08), tf(d5[4] & 0x04), tf(d5[4] & 0x02), tf(d5[4] & 0x01),
         d4[0], d4[1], d4[2], d4[3], d4[4], d4[5], d4[6], d4[7],
         d5[0], d5[1], d5[2], d5[3], d5[4], d5[5], d5[6], d5[7]);
-    /* С текстовым режимом блок 6 — его состояние, сброса с клавиатуры там нет */
-    if ((feat2 & BF2_KBD) && !has_text) n += kbd_json(out + (n < max ? n : max), room(n, max));
+    /* С текстовым режимом и со снимками кадра (rev5, PSRAM) блок 6 занят ими, а не
+     * rom_sense: разбор «подпись ПЗУ НЕТ, first 000000c500» был чужими данными */
+    if ((feat2 & BF2_KBD) && !has_text && !has_snap) n += kbd_json(out + (n < max ? n : max), room(n, max));
     if (feat & BF_FDC)   n += fdc_json(out + (n < max ? n : max), room(n, max));
     n += snprintf(out + (n < max ? n : max), (size_t)room(n, max),
                   ",\"mix\":[%u,%u,%u,%u,%u,%u,%u,%u]",

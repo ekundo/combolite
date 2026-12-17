@@ -15,6 +15,8 @@
  * его сама (hdl/esp_mem.v), страницы идут подряд за A15. Буферов два: пока
  * один уходит в статику, второй наполняется по SPI. Порядок байт — как в
  * файле: байт по указателю — первый байт пары в буфере. */
+void (*kvaz_progress)(void);
+
 int kvaz_fill(FILE *f, uint32_t base, uint32_t len, void (*tick)(void))
 {
     static uint8_t blk[COMBO_SECTOR];
@@ -29,6 +31,7 @@ int kvaz_fill(FILE *f, uint32_t base, uint32_t len, void (*tick)(void))
         if (combo_block_wait() < 0) return -1;
         combo_block_write_n(b);
         b ^= 1;
+        if (kvaz_progress) kvaz_progress();
         if (tick && link_ms() - last >= 1000) { tick(); last = link_ms(); }
     }
     return combo_block_wait() < 0 ? -1 : 0;
@@ -50,6 +53,7 @@ int kvaz_dump(FILE *f, uint32_t base, uint32_t len)
         if (off + COMBO_SECTOR < len) combo_block_read_n(b ^ 1);
         combo_buf_read_n(b, blk);
         if (fwrite(blk, 1, sizeof blk, f) != sizeof blk) { combo_block_wait(); return -1; }
+        if (kvaz_progress) kvaz_progress();
         b ^= 1;
     }
     return 0;
@@ -68,6 +72,7 @@ int kvaz_fill_mem(const uint8_t *src, uint32_t base, uint32_t len, void (*tick)(
         if (combo_block_wait() < 0) return -1;
         combo_block_write_n(b);
         b ^= 1;
+        if (kvaz_progress) kvaz_progress();
         if (tick && link_ms() - last >= 1000) { tick(); last = link_ms(); }
     }
     return combo_block_wait() < 0 ? -1 : 0;

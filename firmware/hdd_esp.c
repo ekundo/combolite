@@ -3,6 +3,8 @@
 #include "sdkconfig.h"
 #ifdef CONFIG_COMBO_REV5
 #include "hdd_esp.h"
+#include "hangwd.h"
+#include "srvwd.h"
 #include "hdd_emu.h"
 #include "hdd_fold.h"
 #include "kvaz_img.h"
@@ -42,6 +44,7 @@
 #include "sdmmc_cmd.h"
 
 #include <dirent.h>
+#include <errno.h>
 #include <sys/stat.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -66,6 +69,10 @@ static const char *TAG = "combo-sd";
 #define SD_CD  41
 
 static sdmmc_card_t *card;
+static volatile unsigned wd_probe_fail, wd_reinit_ok, wd_reinit_fail;
+static volatile int wd_down;                    /* карта не ответила на два опроса подряд */
+static volatile uint32_t wd_probe_ms, wd_ok_ms;   /* когда начат последний опрос; когда последний раз ответила */
+static volatile int wd_probing;     /* неответов; не используется; случаев «замолчала» */
 /* Метка тома, если она есть и вся в ASCII: FatFs отдаёт её в кодовой странице
  * 437, и русскую метку в JSON не передать. Пусто — морды пишут «SD-карта». */
 static char sd_label[12];               /* метка FAT — до 11 знаков */
@@ -73,9 +80,26 @@ static char sd_label[12];               /* метка FAT — до 11 знако
 /* Буферы ПЛИС делят винт, заливка и запись квазидиска: кто ими пользуется, тот
  * держит замок (задача rev5 и вызовы морды). */
 static SemaphoreHandle_t buf_lock;
-static void lock(void)   { if (!buf_lock) buf_lock = xSemaphoreCreateRecursiveMutex();
-                           xSemaphoreTakeRecursive(buf_lock, portMAX_DELAY); }
+/* Ожидание замка с пределом (hangwd.h): виснуть на нём вечно значило бы молчащий
+ * сервер до выключения питания (17.12.2026). */
+static void lock(void)   { if (!buf_lock) { buf_lock = xSemaphoreCreateRecursiveMutex(); hangwd_lock_register("buf", buf_lock); }
+                           HANGWD_TAKE_R(buf_lock, "buf"); }
 static void unlock(void) { xSemaphoreGiveRecursive(buf_lock); }
+
+/* Тот же замок, но с сроком: для вызовов из задачи HTTP-сервера (17.12.2026).
+ * Сервер однопоточный (serve.c), и ожидание без срока здесь — это мёртвый HTTP
+ * на всё время, пока другая задача держит замок и пишет на встающую карту
+ * (каждая команда SDMMC до 5 с, а замок держат на целый образ квазидиска).
+ * 0 — не взяли за LOCK_SRV_MS: вызывающий отвечает 503 и ничего не трогает. */
+#define LOCK_SRV_MS 15000
+static int lock_to(unsigned ms)
+{
+    if (!buf_lock) buf_lock = xSemaphoreCreateRecursiveMutex();
+    if (xSemaphoreTakeRecursive(buf_lock, pdMS_TO_TICKS(ms)) == pdTRUE) return 1;
+    ESP_LOGW(TAG, "buffer lock not taken in %u ms (holder %s)", ms,
+             xSemaphoreGetMutexHolder(buf_lock) ? pcTaskGetName(xSemaphoreGetMutexHolder(buf_lock)) : "-");
+    return 0;
+}
 
 /* ------------------------------------------------------------ настройки */
 
@@ -194,6 +218,65 @@ static void rom_provision(void)
     fclose(f);
 }
 
+/* СТОРОЖ КАРТЫ (только наблюдение). 16.12.2026 карта перестала писать (sdmmc_write_blocks 0x107, потом не читались
+ * и каталоги) и ожила только после компьютера. Автоматическое лечение не получилось: повторная инициализация
+ * (sdmmc_card_init) на исправной карте падает на чтении SCR (0xffffffff) и роняет её в то же состояние с 0x107 до
+ * перезагрузки ESP, а отмонтировать и смонтировать заново под открытыми файлами (винт, проигрыватель, WebDAV)
+ * нельзя. Поэтому сторож раз в секунду спрашивает состояние (CMD13), считает неответы и пишет в журнал один раз,
+ * когда карта замолчала и когда ответила снова; счётчик виден в /api/info и combo.py info. */
+static void sd_wd_task(void *arg)
+{
+    int bad = 0, down = 0;
+    (void)arg;
+    for (;;) {
+        vTaskDelay(pdMS_TO_TICKS(1000));
+        if (!card) continue;
+        wd_probe_ms = link_ms(); wd_probing = 1;
+        if (sdmmc_get_status(card) == ESP_OK) {
+            wd_probing = 0; wd_ok_ms = link_ms();
+            if (down) { ESP_LOGW(TAG, "SD watchdog: card answers again"); down = 0; wd_down = 0; }
+            bad = 0;
+            continue;
+        }
+        wd_probing = 0;
+        wd_probe_fail++;
+        if (++bad >= 2 && !down) { down = 1; wd_down = 1; wd_reinit_fail++; ESP_LOGE(TAG, "SD watchdog: card does not answer (status)"); }
+    }
+}
+
+static void sd_wd_start(void)
+{
+    static int started;
+    if (started) return;
+    started = 1;
+    xTaskCreate(sd_wd_task, "sdwd", 3072, 0, 1, 0);
+}
+
+static SemaphoreHandle_t mus_mx;                /* ниже: замок папок music */
+
+/* Для http.c: не начинать запись на карту, что не отвечает (503 сразу). */
+int sd_wd_down(void) { return wd_down; }
+
+/* Для сторожа сервера (srvwd_esp.c): кто держит замки, жив ли опрос карты. Ничего
+ * не берёт: зовётся, когда сервер уже стоит. Опрос, начатый давно и не
+ * вернувшийся, значит, что драйвер SDMMC держит мьютекс запросов (его ждут все,
+ * в том числе сервер в f_write). */
+void sd_diag(char *out, size_t max)
+{
+    TaskHandle_t h1 = buf_lock ? xSemaphoreGetMutexHolder(buf_lock) : 0;
+    TaskHandle_t h2 = mus_mx ? xSemaphoreGetMutexHolder(mus_mx) : 0;
+    uint32_t now = link_ms();
+    snprintf(out, max, "bufl=%s musl=%s sdwd=%s%us down=%d",
+             h1 ? pcTaskGetName(h1) : "-", h2 ? pcTaskGetName(h2) : "-",
+             wd_probing ? "stuck " : "ok ", (unsigned)((wd_probing ? now - wd_probe_ms : now - wd_ok_ms) / 1000),
+             wd_down);
+}
+
+void sd_wd_stats(unsigned *probe_fail, unsigned *reinit_ok, unsigned *reinit_fail)
+{
+    *probe_fail = wd_probe_fail; *reinit_ok = wd_reinit_ok; *reinit_fail = wd_reinit_fail;
+}
+
 int sd_mount(void)
 {
     esp_vfs_fat_sdmmc_mount_config_t mc = {
@@ -206,7 +289,18 @@ int sd_mount(void)
     esp_err_t e;
 
     cfg_load();
-    slot.width = 4;
+    /* Шина SD: частота и ширина из NVS (/api/rev5/sdcfg), по умолчанию 20 МГц и 4 линии. Для разбора сбоев записи
+     * (карта «отваливалась» с sdmmc_write_blocks 0x107, 16.12.2026). */
+    {
+        nvs_handle_t h; uint32_t khz = 0; uint8_t w = 0;
+        if (nvs_open(NS, NVS_READONLY, &h) == ESP_OK) {
+            nvs_get_u32(h, "sdkhz", &khz); nvs_get_u8(h, "sdw", &w);
+            nvs_close(h);
+        }
+        if (khz >= 400 && khz <= 40000) host.max_freq_khz = (int)khz;
+        slot.width = (w == 1 || w == 4) ? w : 4;
+        ESP_LOGI(TAG, "SD bus: %d kHz, %d bit", host.max_freq_khz, (int)slot.width);
+    }
     slot.clk = SD_CLK; slot.cmd = SD_CMD;
     slot.d0 = SD_D0; slot.d1 = SD_D1; slot.d2 = SD_D2; slot.d3 = SD_D3;
     slot.cd = SD_CD;
@@ -227,6 +321,7 @@ int sd_mount(void)
             if (*c < 0x20 || *c > 0x7E) { sd_label[0] = 0; break; }
     }
 #endif
+    sd_wd_start();
     rom_provision();
     ESP_LOGI(TAG, "SD card: %s, %llu MB, label '%s'", card->cid.name,
              (unsigned long long)card->csd.capacity * card->csd.sector_size / (1024 * 1024), sd_label);
@@ -266,6 +361,7 @@ static void fill_one(int n)
 /* Изменённые блоки, ещё не сброшенные на карту (5Bh гасит карту ПЛИС при
  * чтении, так что копятся здесь). */
 static uint16_t kd_pend;
+static uint8_t *setup_saved;            /* квазидиск 10h до настройки; не 0 — настройка идёт (ниже, «настройка с Вектора») */
 static uint32_t kd_first_ms, kd_last_ms;
 
 /* Карту читает только этот файл (чтение её гасит); блиттер узнаёт о
@@ -302,7 +398,8 @@ static void kvaz_fill_mask(int disks)
     if (disks & 1) fill_one(0);
     if (disks & 2) fill_one(1);
     kd_poll_map();                      /* залитое — не изменения «Вектора» */
-    kd_pend = 0;
+    if (disks & 1) kd_pend &= 0xFF00;   /* чужой диск, не залитый сейчас, свои несохранённые блоки сохраняет */
+    if (disks & 2) kd_pend &= 0x00FF;
     unlock();
 }
 
@@ -313,8 +410,8 @@ static int kvaz_flush_mask(int disks)
 {
     int n, bad = 0;
 
-    if (!card) return -1;
-    lock();
+    if (!card || !lock_to(LOCK_SRV_MS)) return -1;   /* изменения остаются в kd_pend: следующая попытка их возьмёт */
+    if (setup_saved) { unlock(); return -1; }       /* в квазидиске образ настройки или файл с /sd/rom: в образы карты его не писать */
     kd_poll_map();
     for (n = 0; n < 2; n++) {
         char path[sizeof MOUNT + REV5_NAME_MAX + 1];
@@ -324,7 +421,7 @@ static int kvaz_flush_mask(int disks)
 
         if (!(disks & (1 << n)) || !mask || kd_path(n, path, sizeof path) < 0) continue;
         f = fopen(path, "r+b");
-        if (!f) f = fopen(path, "w+b");             /* образа ещё нет — заводим */
+        if (!f && errno == ENOENT) f = fopen(path, "w+b");   /* образа ещё нет — заводим; при другой ошибке (ENFILE, EIO) w+ обнулил бы живой образ */
         if (!f || kvaz_save(f, n, mask) < 0) {
             ESP_LOGE(TAG, "%s: quasi-disk %d not saved", path, n + 1);
             bad = 1;
@@ -354,7 +451,6 @@ extern const uint8_t _binary_SETUP_COM_end[];
 extern const uint8_t _binary_TEST_COM_start[];   /* кладётся в /sd/rom, пока там нет файла того же размера (rom_provision) */
 extern const uint8_t _binary_TEST_COM_end[];
 
-static uint8_t *setup_saved;            /* квазидиск 10h до настройки; не 0 — настройка идёт */
 static uint16_t setup_pend;             /* kd_pend до настройки: образ настройки его не трогает */
 static int      setup_forced;           /* квазидиск 10h выключен настройкой: на время включали мы */
 static uint8_t  setup_dev_orig;
@@ -370,7 +466,7 @@ static void setup_restore(void)
     heap_caps_free(setup_saved);
     setup_saved = 0;
     kd_poll_map();                      /* залитое — не изменения «Вектора» */
-    kd_pend = setup_pend;
+    kd_pend = (uint16_t)((kd_pend & 0xFF00) | (setup_pend & 0x00FF));   /* 11h настройка не трогала: его блоки, в том числе новые, остаются */
     if (setup_forced) {                 /* выбор хозяина в настройке (SET) главнее */
         setup_forced = 0;
         board_get(&s);
@@ -534,6 +630,7 @@ static void rev5_task(void *arg)
     (void)arg;
     for (;;) {
         int r;
+        hangwd_beat(HW_RTASK);
         lock();
         r = hdd_emu_poll();
         if (hdd_emu_stat.cmds != seen_cmds) {
@@ -601,7 +698,7 @@ static int dav_ready(void)
 /* Правка через WebDAV: открытые файлы винта из папки — забыть. */
 static void dav_changed(const char *rel)
 {
-    if (!strncmp(rel, "/fdd/", 5)) ataf_forget();
+    if (!strncmp(rel, "/fdd/", 5)) { ataf_forget(); hdd_emu_invalidate(); }
     ESP_LOGI(TAG, "WebDAV changed %s", rel);
 }
 
@@ -744,7 +841,12 @@ static int pcm_started;
 static volatile int tone_req = -1;      /* тест звука с «Вектора» (настройка): 0 левый, 1 правый; -1 нет */
 int rev5_pcm_tone(int right) { if (rev5_pcm_off()) return -1; tone_req = right & 1; return 0; }
 static volatile int mus_req;            /* почта от канала: байт + 100h; 0 — нет */
-static int  mus_lock(TickType_t t) { return mus_mx && xSemaphoreTake(mus_mx, t) == pdTRUE; }
+static int  mus_lock(TickType_t t)
+{
+    if (!mus_mx) return 0;
+    if (t == portMAX_DELAY) { HANGWD_TAKE(mus_mx, "mus"); return 1; }
+    return xSemaphoreTake(mus_mx, t) == pdTRUE;
+}
 static void mus_unlock(void) { xSemaphoreGive(mus_mx); }
 
 static void mus_init(void)
@@ -752,6 +854,7 @@ static void mus_init(void)
     static StaticSemaphore_t b;
     if (mus_mx) return;
     mus_mx = xSemaphoreCreateMutexStatic(&b);
+    hangwd_lock_register("mus", mus_mx);
     music_root(MUSIC_DIR);
 }
 
@@ -788,7 +891,7 @@ int pcm4_tracks(void (*fn)(void *ctx, const char *name), void *ctx)
     trk_cb_t t = { fn, ctx };
     int nf, nt, rc;
     mus_init();
-    if (!card || !mus_lock(portMAX_DELAY)) return -1;
+    if (!card || !mus_lock(pdMS_TO_TICKS(10000))) return -1;
     rc = music_list(trk_only, &t, &nf, &nt);
     mus_unlock();
     return rc < 0 ? -1 : nt;
@@ -802,7 +905,7 @@ int pcm4_cd(int act, int i)
     int rc = 0;
     mus_init();
     if (act == 0) return 0;                     /* прочесть: карты нет — пустой список, не отказ */
-    if (!card || !mus_lock(portMAX_DELAY)) return -1;
+    if (!card || !mus_lock(pdMS_TO_TICKS(10000))) return -1;
     if (act == 1) rc = music_enter(i);
     else if (act == 2) rc = music_up();
     else if (act == 3) music_home();
@@ -817,7 +920,7 @@ int pcm4_list(void (*fn)(void *ctx, const char *name, int dir), void *ctx, int *
     mus_init();
     *nf = *nt = *depth = 0;
     if (max > 0) cwd[0] = 0;
-    if (!card || !mus_lock(portMAX_DELAY)) return -1;
+    if (!card || !mus_lock(pdMS_TO_TICKS(10000))) return -1;
     rc = music_list(fn, ctx, nf, nt);
     *depth = music_depth();
     snprintf(cwd, (size_t)max, "%s", music_cwd());
@@ -832,7 +935,7 @@ int pcm4_play(int n, int m)
     int c;
     mus_init();
     if (!pcm_started) return -2;
-    if (!mus_lock(portMAX_DELAY)) return -1;
+    if (!mus_lock(pdMS_TO_TICKS(10000))) return -1;
     c = music_play(n, m);
     mus_unlock();
     if (c < 0) return -1;
@@ -844,7 +947,7 @@ int pcm4_play(int n, int m)
 void pcm4_mode(int m)
 {
     mus_init();
-    if (!mus_lock(portMAX_DELAY)) return;
+    if (!mus_lock(pdMS_TO_TICKS(10000))) return;
     music_mode(m);
     mus_unlock();
 }
@@ -858,7 +961,7 @@ int pcm4_playing(int *here, unsigned *chg, int *mode, int *seq, int *vol, char *
     *vol = pcm_volume_now();
     *here = 0; *chg = 0; *mode = 0; *seq = 0;
     if (max > 0) path[0] = 0;
-    if (!mus_lock(portMAX_DELAY)) return now;
+    if (!mus_lock(pdMS_TO_TICKS(10000))) return now;
     *here = music_now_here();
     *chg = music_changes();
     *mode = music_get_mode();
@@ -1133,6 +1236,7 @@ int hdd_esp_start(void)
     board_sram_fn = sram_read;
     board_sram_wr_fn = sram_write;
     board_ps_fn = ps_blocks;
+    kvaz_progress = srvwd_beat;                 /* образ квазидиска на медленной карте: сервер не завис */
     board_ps_lock = ps_lock;
     /* шрифт текстового режима: при старте; после перезаливки ПЛИС — board_reapply */
     if (board_text_font() == 0) ESP_LOGI(TAG, "text mode font loaded");
@@ -1175,8 +1279,7 @@ static void rescan_locked(void)
 
 int fold_rescan(void)
 {
-    if (!fold_active()) return -1;
-    lock();
+    if (!fold_active() || !lock_to(LOCK_SRV_MS)) return -1;
     rescan_locked();
     unlock();
     ESP_LOGI(TAG, "rescan of %s: %d disks", FDD_DIR, hfold_disks());
@@ -1204,11 +1307,18 @@ static void follow(const char *from, const char *to)
 
 int fold_change(int (*fn)(void *ctx), void *ctx, const char *from, const char *to, int rescan)
 {
-    int r;
-    lock();
+    int r, vfd_hit;
+    if (!lock_to(LOCK_SRV_MS)) return -1;       /* срок: сервер однопоточный; вызывающий отвечает 503 */
+    /* Удаляют (from без to) образ, что держит виртуальный дисковод: его открытый файл после unlink писал бы
+     * в освобождённые кластеры (FF_FS_LOCK = 0, FatFs открытый файл удалить даёт). Закрыть до, открыть после:
+     * файла нет — дисковод выключится. */
+    vfd_hit = from && !to && cfg.vfd[0] && !strncmp(from, "/fdd/", 5) && !strcasecmp(from + 5, cfg.vfd);
+    if (vfd_hit) vfd_stop();
     ataf_forget();                              /* файлы дискет закрыты на время правки */
     r = fn(ctx);
+    hdd_emu_invalidate();                       /* сектор, ушедший вперёд в буфер ПЛИС, мог смениться под правкой */
     if (!r) follow(from, to);
+    if (vfd_hit) vfd_apply();
     if (rescan && fold_active()) rescan_locked();
     unlock();
     return r;
@@ -1270,6 +1380,17 @@ static fdd_report_t job_rep;
 
 static void job_progress(int cyl, int of) { job_cyl = cyl; job_of = of; }
 
+/* Готовый снимок встаёт на место образа: старый — прочь, новый — под его имя (fold_change забывает открытые
+ * файлы винта на это время). Имя без .fdd: папку дискет оно не пополняет. */
+#define SNAP_TMP FDD_DIR "/snap.tmp"
+typedef struct { const char *tmp, *dst; } replace_t;
+static int op_replace(void *c)
+{
+    const replace_t *r = c;
+    remove(r->dst);                                     /* нет прежнего образа — не беда */
+    return rename(r->tmp, r->dst);
+}
+
 static void job_task(void *arg)
 {
     char path[sizeof FDD_DIR + REV5_NAME_MAX + 1];
@@ -1278,13 +1399,22 @@ static void job_task(void *arg)
 
     mkdir(FDD_DIR, 0777);
     snprintf(path, sizeof path, FDD_DIR "/%s", job_name);
-    f = fopen(path, wr ? "rb" : "wb");
+    /* Снимок пишется во временный файл: образ с тем же именем, снятый раньше, при отказе (дисковод занят, диска
+     * нет, стук машины) прежде пропадал — wb обрезал его сразу, а недоснятое удалялось. */
+    f = fopen(wr ? path : SNAP_TMP, wr ? "rb" : "wb");
     if (!f) job_rc = FDD_ERROR;
     else {
         job_rc = wr ? fdd_write(job_drive, f, job_progress, &job_rep)
                     : fdd_snap(job_drive, f, job_progress, &job_rep);
-        fclose(f);
-        if (!wr && job_rc != FDD_OK) remove(path);       /* недоснятое не оставлять */
+        if (fclose(f) != 0 && !wr && job_rc == FDD_OK) job_rc = FDD_ERROR;   /* последний блок не лёг на карту */
+        if (!wr && job_rc != FDD_OK) remove(SNAP_TMP);   /* недоснятое не оставлять */
+        if (!wr && job_rc == FDD_OK) {
+            replace_t r = { SNAP_TMP, path };
+            if (fold_change(op_replace, &r, 0, 0, 0) != 0 && fold_change(op_replace, &r, 0, 0, 0) != 0) {
+                ESP_LOGE(TAG, "snapshot kept as %s: could not put it in place of %s", SNAP_TMP, path);
+                job_rc = FDD_ERROR;
+            }
+        }
     }
     ESP_LOGI(TAG, "%s %s drive %d: %d, %d tracks", job_kind, path, job_drive, job_rc, job_rep.tracks);
     job_run = 0;
@@ -1724,7 +1854,7 @@ int rev5_api(const char *method, const char *path, const char *query, char *out,
     }
     if (!strcmp(path, "/api/rev5/snapdbg")) {        /* диагностика снимков экрана: диагностический порт 6, 24 выборки */
         int i, n = 0;
-        lock();
+        if (!lock_to(LOCK_SRV_MS)) { snprintf(out, (size_t)outlen, "busy: buffers are held by another task, try again"); return 503; }
         n += snprintf(out + n, (size_t)outlen - (size_t)n, "{\"present\":%d,\"samples\":[", board_snap_present());
         for (i = 0; i < 24; i++) {
             uint8_t a = combo_diag6(0), b = combo_diag6(1), c = combo_diag6(2), d = combo_diag6(3), e = combo_diag6(1);
@@ -1759,10 +1889,89 @@ int rev5_api(const char *method, const char *path, const char *query, char *out,
             t2 = t1 - t0;
             n += snprintf(out + n, (size_t)outlen - (size_t)n, "\"tick_avg_us\":%u,\"tick_max_us\":%u,\"tick20_us\":%u,", (unsigned)(tk / 20), (unsigned)mx, (unsigned)t2);
         }
-        { extern uint32_t board_delta_dbg[10], board_delta_prof[8]; n += snprintf(out + n, (size_t)outlen - (size_t)n, "\"delta_prof_ms\":[%u,%u,%u,%u,%u,%u,%u],", (unsigned)board_delta_prof[0], (unsigned)board_delta_prof[1], (unsigned)board_delta_prof[2], (unsigned)board_delta_prof[3], (unsigned)board_delta_prof[4], (unsigned)board_delta_prof[5], (unsigned)board_delta_prof[6]); n += snprintf(out + n, (size_t)outlen - (size_t)n, "\"delta_dbg\":[%u,%u,%u,%u,%u,%u,%u,%u,%u,%u],", (unsigned)board_delta_dbg[0], (unsigned)board_delta_dbg[1], (unsigned)board_delta_dbg[2], (unsigned)board_delta_dbg[3], (unsigned)board_delta_dbg[4], (unsigned)board_delta_dbg[5], (unsigned)board_delta_dbg[6], (unsigned)board_delta_dbg[7], (unsigned)board_delta_dbg[8], (unsigned)board_delta_dbg[9]); }
+        { extern uint32_t board_delta_dbg[10], board_delta_prof[10]; n += snprintf(out + n, (size_t)outlen - (size_t)n, "\"delta_prof_ms\":[%u,%u,%u,%u,%u,%u,%u,%u,%u,%u],", (unsigned)board_delta_prof[0], (unsigned)board_delta_prof[1], (unsigned)board_delta_prof[2], (unsigned)board_delta_prof[3], (unsigned)board_delta_prof[4], (unsigned)board_delta_prof[5], (unsigned)board_delta_prof[6], (unsigned)board_delta_prof[7], (unsigned)board_delta_prof[8], (unsigned)board_delta_prof[9]); n += snprintf(out + n, (size_t)outlen - (size_t)n, "\"delta_dbg\":[%u,%u,%u,%u,%u,%u,%u,%u,%u,%u],", (unsigned)board_delta_dbg[0], (unsigned)board_delta_dbg[1], (unsigned)board_delta_dbg[2], (unsigned)board_delta_dbg[3], (unsigned)board_delta_dbg[4], (unsigned)board_delta_dbg[5], (unsigned)board_delta_dbg[6], (unsigned)board_delta_dbg[7], (unsigned)board_delta_dbg[8], (unsigned)board_delta_dbg[9]); }
         { extern uint32_t http_stream_dbg[8], http_stream_dbg_max, http_stream_hist[6]; n += snprintf(out + n, (size_t)outlen - (size_t)n, "\"stream_hist\":[%u,%u,%u,%u,%u,%u],", (unsigned)http_stream_hist[0], (unsigned)http_stream_hist[1], (unsigned)http_stream_hist[2], (unsigned)http_stream_hist[3], (unsigned)http_stream_hist[4], (unsigned)http_stream_hist[5]); n += snprintf(out + n, (size_t)outlen - (size_t)n, "\"stream_dbg_us\":[%u,%u,%u,%u,%u,%u,%u,%u,%u],", (unsigned)http_stream_dbg[0], (unsigned)http_stream_dbg[1], (unsigned)http_stream_dbg[2], (unsigned)http_stream_dbg[3], (unsigned)http_stream_dbg[4], (unsigned)http_stream_dbg[5], (unsigned)http_stream_dbg[6], (unsigned)http_stream_dbg[7], (unsigned)http_stream_dbg_max); }
         n += snprintf(out + n, (size_t)outlen - (size_t)n, "\"track\":%d}", board_snap_track());
         unlock();
+        return 200;
+    }
+    if (!strcmp(path, "/api/rev5/sdcfg")) {
+        /* ?khz=N&width=1|4: шина SD после перезагрузки (NVS); без параметров - показать. */
+        nvs_handle_t h; uint32_t khz = 0; uint8_t w = 0;
+        unsigned long qk = qnum(query, "khz", 0), qw = qnum(query, "width", 0);
+        if ((qk || qw) && nvs_open(NS, NVS_READWRITE, &h) == ESP_OK) {
+            if (qk) nvs_set_u32(h, "sdkhz", (uint32_t)qk);
+            if (qw) nvs_set_u8(h, "sdw", (uint8_t)qw);
+            nvs_commit(h); nvs_close(h);
+        }
+        if (nvs_open(NS, NVS_READONLY, &h) == ESP_OK) { nvs_get_u32(h, "sdkhz", &khz); nvs_get_u8(h, "sdw", &w); nvs_close(h); }
+        snprintf(out, (size_t)outlen, "{\"khz\":%u,\"width\":%u,\"note\":\"after reboot\"}\n", (unsigned)khz, (unsigned)w);
+        return 200;
+    }
+    if (!strcmp(path, "/api/rev5/sdtest")) {
+        /* ?mb=N&chunk=K: записать файл N МБ кусками по K КБ в /sd/.sdtest и прочитать обратно с проверкой; считает
+         * ошибки записи и чтения, время и скорость. Без сети и винта: чистая карта. */
+        static uint8_t *tb;
+        int mb = (int)qnum(query, "mb", 8), ck = (int)qnum(query, "chunk", 16), i, werr = 0, rerr = 0, bad = 0;
+        size_t cs, total, done = 0;
+        int64_t t0, tw, tr;
+        FILE *f;
+        if (mb < 1) mb = 1;
+        if (mb > 200) mb = 200;
+        if (ck < 1) ck = 1;
+        if (ck > 128) ck = 128;
+        cs = (size_t)ck * 1024; total = (size_t)mb * 1024 * 1024;
+        if (!card) { snprintf(out, (size_t)outlen, "{\"error\":\"no card\"}\n"); return 503; }
+        if (!tb && !(tb = heap_caps_malloc(131072, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT))) return 500;
+        t0 = esp_timer_get_time();
+        f = fopen("/sd/.sdtest", "wb");
+        if (!f) { snprintf(out, (size_t)outlen, "{\"error\":\"cannot open\"}\n"); return 500; }
+        while (done < total) {
+            for (i = 0; i < (int)cs; i++) tb[i] = (uint8_t)((done + (size_t)i) * 2654435761u >> 13);
+            if (fwrite(tb, 1, cs, f) != cs) { werr++; break; }
+            done += cs;
+        }
+        if (fclose(f) != 0) werr++;
+        tw = esp_timer_get_time() - t0;
+        t0 = esp_timer_get_time();
+        f = fopen("/sd/.sdtest", "rb");
+        if (f) {
+            size_t at = 0;
+            while (at < done) {
+                size_t k = fread(tb, 1, cs, f);
+                if (k == 0) { rerr++; break; }
+                for (i = 0; i < (int)k; i++) if (tb[i] != (uint8_t)((at + (size_t)i) * 2654435761u >> 13)) { bad++; break; }
+                at += k;
+            }
+            fclose(f);
+        } else rerr++;
+        tr = esp_timer_get_time() - t0;
+        remove("/sd/.sdtest");
+        snprintf(out, (size_t)outlen, "{\"mb\":%d,\"chunk_kb\":%d,\"write_errors\":%d,\"read_errors\":%d,\"bad_chunks\":%d,"
+                 "\"write_kbs\":%.0f,\"read_kbs\":%.0f}\n", (int)(done >> 20), ck, werr, rerr, bad,
+                 tw ? (double)done / 1.024 * 1000.0 / (double)tw : 0.0, tr ? (double)done / 1.024 * 1000.0 / (double)tr : 0.0);
+        return 200;
+    }
+    if (!strcmp(path, "/api/rev5/blkbench")) {
+        /* Замер чтения блоков снимка: мкс на блок. mode 0 - как ps_blocks (адрес, чтение в буфер, ожидание, перенос),
+         * 1 - без переноса (адрес, чтение в буфер, ожидание), 2 - только перенос буфера, 3 - только адрес и команда.
+         * Читает 64 блока кадра (страница 0 снимка), n проходов; кадровые записи машины это не трогает. */
+        static uint8_t bb[COMBO_SECTOR];
+        int n = (int)qnum(query, "n", 20), mode = (int)qnum(query, "mode", 0), it, k;
+        int64_t t0;
+        if (n < 1) n = 1;
+        if (n > 500) n = 500;
+        if (!lock_to(LOCK_SRV_MS)) { snprintf(out, (size_t)outlen, "busy: buffers are held by another task, try again"); return 503; }
+        t0 = esp_timer_get_time();
+        for (it = 0; it < n; it++)
+            for (k = 0; k < 64; k++) {
+                if (mode != 2) { combo_xaddr(SNAP_XRAW | (uint32_t)k << 9); combo_block_read_n(k & 1); }
+                if (mode == 0 || mode == 1) combo_block_wait();
+                if (mode == 0 || mode == 2) combo_buf_read_n(k & 1, bb);
+            }
+        t0 = esp_timer_get_time() - t0;
+        unlock();
+        snprintf(out, (size_t)outlen, "{\"mode\":%d,\"blocks\":%d,\"us_per_block\":%.1f}\n", mode, n * 64, (double)t0 / (n * 64));
         return 200;
     }
     if (!strcmp(path, "/api/rev5/spitest")) {
@@ -1781,7 +1990,7 @@ int rev5_api(const char *method, const char *path, const char *query, char *out,
         if (n > 5000) n = 5000;
         if (len < 0 || len > COMBO_SECTOR) len = 0;
         lim = len ? len : COMBO_SECTOR;
-        lock();
+        if (!lock_to(LOCK_SRV_MS)) { snprintf(out, (size_t)outlen, "busy: buffers are held by another task, try again"); return 503; }
         memset(pw, 0, sizeof pw);
         for (it = 0; it < n; it++) {
             int f = -1, c = 0, l = 0;
@@ -1819,7 +2028,7 @@ int rev5_api(const char *method, const char *path, const char *query, char *out,
     if (!card) { snprintf(out, (size_t)outlen, "no SD card"); return 503; }
     if (!strcmp(path, "/api/rev5/hdd/rescan")) {
         if (hdd_mode != 2) { snprintf(out, (size_t)outlen, "the hard disk is not built from %s", FDD_DIR); return 409; }
-        lock();
+        if (!lock_to(LOCK_SRV_MS)) { snprintf(out, (size_t)outlen, "busy: buffers are held by another task, try again"); return 503; }
         ataf_rescan();
         disk.sectors = hfold_sectors();
         hdd_emu_start(&disk);
@@ -1835,7 +2044,7 @@ int rev5_api(const char *method, const char *path, const char *query, char *out,
     if (!strcmp(path, "/api/rev5/kd/fill")) {       /* квазидиски из образов kd1/kd2 сейчас, как по ВВОД+БЛК: машина стартует заново */
         int mask = qnum(query, "mask", cfg.kd_vvod ? cfg.kd_vvod : 3), held = 0, i, loader;
         if (!card) { snprintf(out, (size_t)outlen, "no SD card"); return 503; }
-        lock();
+        if (!lock_to(LOCK_SRV_MS)) { snprintf(out, (size_t)outlen, "busy: buffers are held by another task, try again"); return 503; }
         setup_abort();
         if (cfg.kd_save) kvaz_flush_mask(cfg.kd_save);
         board_keys(KEY_VVOD);                         /* свой ВВОД: ПЛИС держит машину в сбросе */
@@ -1861,13 +2070,17 @@ int rev5_api(const char *method, const char *path, const char *query, char *out,
             return 400;
         }
         snprintf(p, sizeof p, MOUNT "/%s", name);
-        f = fopen(p, "wb");
-        if (!f) { snprintf(out, (size_t)outlen, "cannot create %s", name); return 503; }
-        lock();
+        if (!lock_to(LOCK_SRV_MS)) { snprintf(out, (size_t)outlen, "busy: buffers are held by another task, try again"); return 503; }
+        /* через временный файл: образ с этим именем уже мог быть, и неудачная выгрузка не должна его уносить */
+        f = fopen(MOUNT "/kd-save.tmp", "wb");
+        if (!f) { unlock(); snprintf(out, (size_t)outlen, "cannot create %s", name); return 503; }
         rc = kvaz_dump(f, n == 2 ? KVAZ2_BASE : KVAZ1_BASE, KVAZ_BYTES);
+        if (fclose(f) != 0) rc = -1;
+        if (rc == 0) { remove(p); if (rename(MOUNT "/kd-save.tmp", p) != 0) rc = -2; }
+        else remove(MOUNT "/kd-save.tmp");
         unlock();
-        fclose(f);
-        if (rc != 0) { remove(p); snprintf(out, (size_t)outlen, "FPGA did not give the quasi-disk"); return 503; }
+        if (rc == -2) { snprintf(out, (size_t)outlen, "cannot put the image in place of %s (kept as kd-save.tmp)", name); return 503; }
+        if (rc != 0) { snprintf(out, (size_t)outlen, "FPGA did not give the quasi-disk"); return 503; }
         rev5_json(out, outlen);
         return 200;
     }

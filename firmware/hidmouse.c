@@ -95,7 +95,9 @@ int hidm_parse(const uint8_t *d, int n, hidm_t *m)
                     ids[nid] = g.id; bits[nid] = 0; nid++;
                 }
                 if (!(v & 1) && g.size && g.size <= 32) {   /* не константа */
-                    for (k = 0; k < (int)g.count; k++) {
+                    /* Report Count бывает до 2^32: у устройства-шутника цикл по
+                     * нему гонял бы задачу USB секундами. Мыши хватает 256 полей. */
+                    for (k = 0; k < (int)g.count && k < 256; k++) {
                         uint32_t u;
                         uint16_t off = (uint16_t)(bits[slot] + k * g.size);
                         if (k < nu) u = usage[k];

@@ -37,7 +37,8 @@ enum {
     SDPUT_EXISTS = -1,      /* 409: файл есть, а overwrite нет */
     SDPUT_ORDER  = -2,      /* 409: off не равен размеру файла */
     SDPUT_OPEN   = -3,      /* 500: не открылся */
-    SDPUT_WRITE  = -4       /* 500: запись или закрытие не прошли */
+    SDPUT_WRITE  = -4,      /* 500: запись или закрытие не прошли */
+    SDPUT_BUSY   = -5       /* 503: замок винта не взят в срок (hdd_esp.c, fold_change) */
 };
 
 typedef struct {

@@ -28,6 +28,7 @@
 #include "board.h"
 #include "combo.h"
 #include "link.h"
+#include "hangwd.h"
 #include "mouse_tab.h"
 
 #include "esp_log.h"
@@ -71,6 +72,8 @@ void board_tick_mouse_present(int on) { ms_present = on; }
 
 /* Блиттер: ПЛИС перезалита, слой и страницу — заново. */
 __attribute__((weak)) void blit_fpga_reset(void) { }
+/* Сброс машины: блиттер прошлого сеанса перестаёт читать заголовок кольца (blit_esp.c). */
+__attribute__((weak)) void blit_machine_reset(void) { }
 
 /* Перезалили ПЛИС: коэффициенты у неё — 255, счёт мыши — с нуля. */
 void board_tick_fpga_reset(void)
@@ -109,6 +112,7 @@ static void tick(int resend)
     if (committed) mtab_log(&mt, (uint16_t)(lg[1] | lg[2] << 8));
     if (lg[0] & 1) mtab_reset(&mt);
     portEXIT_CRITICAL(&mlock);
+    if (lg[0] & 1) blit_machine_reset();    /* до слов ящика того же журнала: порядок сохраняется */
     if (lg[0] & 2) blit_frame_request();
     if (lg[11] >= 2) blit_mailbox(lg[12]);
     if (lg[11] >= 1) blit_mailbox(lg[13]);
@@ -135,6 +139,7 @@ static void tick_task(void *arg)
     portEXIT_CRITICAL(&mlock);
     for (;;) {
         vTaskDelayUntil(&last, pdMS_TO_TICKS(2));
+        hangwd_beat(HW_TICK);
         if (!board_present() || !board_rev5()) continue;
         tick(++n % 500 == 0);
     }

@@ -1,7 +1,9 @@
 #include "serve.h"
+#include "srvwd.h"
 #include "ata.h"
 #include "board.h"
 #include "fpga.h"
+#include "hangwd.h"
 
 #include <errno.h>
 /* sys/poll.h, а не poll.h: в ESP-IDF есть только первый (newlib кладёт его в
@@ -89,11 +91,13 @@ int srv_run(http_cfg_t *hc, net_cfg_t *nc, int once)
     }
     if (!nl) return -1;
     fflush(stdout);
+    srvwd_bind();               /* отметки сторожа считаются только отсюда */
 
     while (!srv_stopped) {
         int nfds = 0, r;
         time_t t;
 
+        srvwd_beat();           /* сторож сервера: виток жив (srvwd.h) */
         for (i = 0; i < nl; i++)      { p[nfds].fd = lfd[i];  p[nfds].events = POLLIN; nfds++; }
         for (i = 0; i < nc_used; i++) { p[nfds].fd = c[i].fd; p[nfds].events = POLLIN; nfds++; }
 
@@ -107,7 +111,9 @@ int srv_run(http_cfg_t *hc, net_cfg_t *nc, int once)
                      any_stream ? 2 : ata_drive_state() == ATA_DRIVE_RESET ? 200 : 1000);
         }
         if (srv_stopped) break;
+        hangwd_beat(HW_SERVE);      /* виток сделан: сторож зависаний (hangwd.h) видит, что сервер жив */
         if (r < 0) { if (errno == EINTR) continue; break; }
+        srvwd_beat();
         t = now_s();
 
         /* Один шаг фоновых дел привода. Дёшев: захват шины при молчащей
@@ -141,7 +147,10 @@ int srv_run(http_cfg_t *hc, net_cfg_t *nc, int once)
             else if (ev & POLLIN) {
                 int rq;
                 c[i].last = t;
+                hangwd_in_request(1);
+                if (c[i].is_nbd) hangwd_request("NBD", "");
                 rq = c[i].is_nbd ? nbd_request(c[i].fd, nc) : http_request(c[i].fd, hc);
+                hangwd_in_request(0);
                 if (rq == 2 && !c[i].is_nbd) {          /* запрос оставил соединение потоком кадров */
                     int k;
                     for (k = 0; k < nc_used; k++)       /* зритель один: прежний поток закрыть */

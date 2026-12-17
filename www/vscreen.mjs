@@ -68,6 +68,34 @@ export async function get_screen(get) {
  * Старая плата параметр не знает и отдаёт снимок — его и показываем. */
 const D_HDR = 300, D_TAILS = [0, PAL_BYTES, PAL_BYTES + BORDER_LINES + 2];
 
+/* Сжатый кадр (fw/board.c, frame_compress): байт 6 = 1, за заголовком (12 байт) идут длина до и после сжатия (по 4
+   байта) и PackBits-поток (c < 128 -- c + 1 байт как есть, иначе повторить следующий байт c - 126 раз); дальше хвост
+   (палитра, бордюр) как есть. Вернёт тот же ответ без сжатия. */
+export function unz(b) {
+  if (b.length < 20 || b[6] !== 1) return b;
+  const raw = (b[12] | b[13] << 8 | b[14] << 16 | b[15] << 24) >>> 0, pk = (b[16] | b[17] << 8 | b[18] << 16 | b[19] << 24) >>> 0;
+  if (20 + pk > b.length || raw > 1 << 20) throw new Error('bad compressed screen frame');
+  const tail = b.length - 20 - pk, o = new Uint8Array(12 + raw + tail);
+  o.set(b.subarray(0, 12));
+  o[6] = 0;
+  let i = 20, e = 20 + pk, w = 12;
+  while (i < e) {
+    const c = b[i++];
+    if (c < 128) {
+      const n = c + 1;
+      if (i + n > e || w + n > 12 + raw) throw new Error('bad compressed screen frame');
+      o.set(b.subarray(i, i + n), w); i += n; w += n;
+    } else {
+      const n = c - 126;
+      if (i >= e || w + n > 12 + raw) throw new Error('bad compressed screen frame');
+      o.fill(b[i++], w, w + n); w += n;
+    }
+  }
+  if (w !== 12 + raw) throw new Error('bad compressed screen frame');
+  o.set(b.subarray(20 + pk), 12 + raw);
+  return o;
+}
+
 export const is_delta = b => b.length >= D_HDR && b[0] === 0x56 && b[1] === 0x44 && b[2] === 0x4C && b[3] === 0x31;
 /* "VDL2": только изменённые байты, прямоугольниками (fw/board.c, rects_build). Байт 4 разряд 1 — за заголовком
    (12 байт) идёт карта 256 байт; дальше число прямоугольников (2 байта) и они: слой, колонка, строка, число колонок
@@ -371,7 +399,7 @@ export class Mirror {
      get.stream(path) -> Response. false — потока нет (старая плата, текстовый режим): ходим запросами. */
   async stream_loop() {
     let resp;
-    try { resp = await this.get.stream('/api/screen/stream') } catch (e) { return false }
+    try { resp = await this.get.stream('/api/screen/stream?z=1') } catch (e) { return false }
     if (!resp.body) return false;
     this.reader = resp.body.getReader();
     this.dc.have = false;
@@ -386,7 +414,7 @@ export class Mirror {
         while (buf.length >= 4) {
           const n = (buf[0] | buf[1] << 8 | buf[2] << 16 | buf[3] << 24) >>> 0;
           if (buf.length < 4 + n) break;
-          const b = buf.subarray(4, 4 + n);
+          const b = unz(buf.subarray(4, 4 + n));
           buf = buf.subarray(4 + n);
           const d = is_delta2(b) ? delta2_frame(this.dc, b) : is_delta(b) ? delta_frame(this.dc, b) : null;
           if (!d) throw new Error('screen stream lost its base');

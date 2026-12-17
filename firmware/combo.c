@@ -9,12 +9,12 @@
 
 uint8_t combo_status(void)
 {
-    uint8_t s;
+    static const uint8_t out[2] = { C_STATUS, 0x00 };
+    uint8_t in[2];
     link_select();
-    link_xfer(C_STATUS);
-    s = link_xfer(0x00);
+    link_xfer_block(out, in, 2);        /* одной транзакцией: две стоили ~50 мкс на опрос (16.12.2026) */
     link_deselect();
-    return s;
+    return in[1];
 }
 
 /* Маска — по числу байт в блоке. Она уже один раз соврала: осталась `& 3` с
@@ -456,12 +456,11 @@ void combo_block_write_n(int buf)
 
 void combo_xaddr(uint32_t a)
 {
+    /* разряд 20 — окно на PSRAM как есть, 21 — перенос одного слова (rev5). Одной транзакцией: четыре отдельные стоили
+     * ~100 мкс на блок снимка (16.12.2026). */
+    uint8_t b[4] = { C_XADDR, (uint8_t)((a >> 16) & 0x3F), (uint8_t)(a >> 8), (uint8_t)a };
     link_select();
-    link_xfer(C_XADDR);
-    /* разряд 20 — окно на PSRAM как есть, 21 — перенос одного слова (rev5) */
-    link_xfer((uint8_t)((a >> 16) & 0x3F));
-    link_xfer((uint8_t)(a >> 8));
-    link_xfer((uint8_t)a);
+    link_xfer_block(b, 0, sizeof b);
     link_deselect();
 }
 

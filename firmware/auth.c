@@ -33,6 +33,8 @@ static int unhex(const char *s, size_t n, uint8_t *out)
     return s[n * 2] == '\0' ? 0 : -1;
 }
 
+int auth_unhex(const char *s, size_t n, uint8_t *out) { return unhex(s, n, out); }
+
 /* Сравнение за постоянное время: обычное memcmp выходит на первом несовпадении,
  * и подпись подбиралась бы побайтно по времени ответа. */
 static int same(const uint8_t *a, const uint8_t *b, size_t n)
@@ -42,6 +44,8 @@ static int same(const uint8_t *a, const uint8_t *b, size_t n)
     for (i = 0; i < n; i++) diff |= (unsigned)(a[i] ^ b[i]);
     return diff == 0;
 }
+
+int auth_same(const uint8_t *a, const uint8_t *b, size_t n) { return same(a, b, n); }
 
 void auth_init(auth_t *a, const char *secret, const uint8_t seed[SHA256_SIZE])
 {
@@ -127,6 +131,11 @@ static auth_slot_t *find_slot(auth_t *a, const uint8_t *nonce)
     return 0;
 }
 
+static uint32_t nonce_ctr(const uint8_t *n)
+{
+    return ((uint32_t)n[4] << 24) | ((uint32_t)n[5] << 16) | ((uint32_t)n[6] << 8) | (uint32_t)n[7];
+}
+
 static auth_slot_t *take_slot(auth_t *a)
 {
     int i, best = 0;
@@ -137,6 +146,10 @@ static auth_slot_t *take_slot(auth_t *a)
         if (a->s[best].used &&
             (uint32_t)(a->clock - a->s[i].touched) >
             (uint32_t)(a->clock - a->s[best].touched)) best = i;
+    }
+    if (a->s[best].used) {                  /* вытесняемая сессия больше не заводится заново */
+        uint32_t c = nonce_ctr(a->s[best].nonce);
+        if (!a->floor_set || (int32_t)(c - a->floor_ctr) > 0) { a->floor_ctr = c; a->floor_set = 1; }
     }
     return &a->s[best];
 }
@@ -207,6 +220,7 @@ int auth_check(auth_t *a, uint32_t now_s,
     }
     else {
         if (need_slot) { a->fails = 0; return AUTH_NO_SLOT; }
+        if (a->floor_set && (int32_t)(ctr - a->floor_ctr) <= 0) { a->fails = 0; return AUTH_NO_SLOT; }
         sl = take_slot(a);
         sl->used = 1;
         memcpy(sl->nonce, nonce, AUTH_NONCE_BYTES);

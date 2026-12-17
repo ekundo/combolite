@@ -138,6 +138,7 @@ static void hang_up(void)
     sock = -1;
     net_out_n = 0;
     online_cmd = 0;
+    plus_n = 0;                         /* плюсы старого соединения не переходят в новое */
     mode = M_CMD;
 }
 
@@ -1200,6 +1201,11 @@ void modem_poll(uint32_t now_ms)
         else if (mode == M_CMD) cmd_char(b, now_ms);
         /* в наборе байты пропадают, как у настоящего модема */
     }
+    /* +++ не сложился: один-два плюса без третьего за секунду - обычные данные
+     * (иначе «+» в меню BBS висел бы, пока не нажмут что-то еще) */
+    if (mode == M_ONLINE && plus_n > 0 && plus_n < 3 && conn != C_UNKNOWN
+        && now_ms - last_in_ms >= GUARD_MS && net_out_n < (int)sizeof net_out - 4)
+        while (plus_n) { tn_out('+'); plus_n--; }
     if (mode == M_ONLINE && plus_n == 3 && now_ms - plus_ms >= GUARD_MS) {
         plus_n = 0;
         online_cmd = 1;

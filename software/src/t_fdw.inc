@@ -11,41 +11,33 @@ fw_len: ds 2                    ; длина сектора, как прочит
 fw_dirty: ds 1                  ; 1 - сектор на диске мог быть изменен (после первой записи)
 fw_try: ds 1
 
-; Читать сектор: HL - буфер. Выход: CF - зависло; A - состояние; fw_n - сколько байт.
-; Горячая фаза без счетчиков: байт приходит раз в 32 мкс.
-fw_rd:  push h
+; Читать сектор: HL - буфер. Выход: CF=0; A - состояние; fw_n - сколько байт.
+; Горячая фаза как в МикроДОС (см. fd_gap в t_fdc.inc): байт раз в 32 мкс, цикл не длиннее 60 тактов.
+fw_rd:  push h                  ; начало буфера
+        xchg                    ; DE - буфер
+        lxi h,fwr_e
+        push h
         mvi a,5
         out f_sec
         mvi a,80h
         out f_cmd
-        lxi b,0
+        lxi h,fwr1
+        call fd_gap
 fwr1:   in f_cmd
         rrc
-        jnc fwr_e               ; занят снят
+        rnc                     ; занят снят: выход на fwr_e
         rrc
-        jc fwr_h                ; DRQ
-        dcx b
-        mov a,b
-        ora c
-        jnz fwr1
-        pop d
-        stc
-        ret
-fwr_h:  in f_dat
-        mov m,a
-        inx h
-fwr_b:  in f_cmd
-        rrc
-        jnc fwr_e
-        rrc
-        jnc fwr_b
-        jmp fwr_h
-fwr_e:  pop d                   ; начало буфера: принято = HL - DE
-        mov a,l
-        sub e
+        jnc fwr1
+        in f_dat
+        stax d
+        inx d
+        pchl
+fwr_e:  pop h                   ; начало буфера: принято = DE - HL
+        mov a,e
+        sub l
         mov e,a
-        mov a,h
-        sbb d
+        mov a,d
+        sbb h
         mov d,a
         xchg
         shld fw_n
@@ -53,32 +45,32 @@ fwr_e:  pop d                   ; начало буфера: принято = HL
         ora a
         ret
 
-; Писать сектор: HL - буфер. Выход: CF - зависло; A - состояние.
-fw_wr:  mvi a,5
+; Писать сектор: HL - буфер. Выход: CF=0; A - состояние. Цикл как в МикроДОС: DRQ опрашивается чаще.
+fw_wr:  xchg                    ; DE - буфер
+        lxi h,fww_e
+        push h
+        mvi a,5
         out f_sec
         mvi a,0A0h
         out f_cmd
-        lxi b,0
+        mvi c,2                 ; маска DRQ
+        lxi h,fww1
+        call fd_gap
 fww1:   in f_cmd
+        ana c
+        jnz fww_d
+        in f_cmd
+        ana c
+        jnz fww_d
+        in f_cmd
         rrc
-        jnc fww_e
+        rnc                     ; занят снят: выход на fww_e
         rrc
-        jc fww_h
-        dcx b
-        mov a,b
-        ora c
-        jnz fww1
-        stc
-        ret
-fww_h:  mov a,m
+        jnc fww1
+fww_d:  ldax d
         out f_dat
-        inx h
-fww_b:  in f_cmd
-        rrc
-        jnc fww_e
-        rrc
-        jnc fww_b
-        jmp fww_h
+        inx d
+        pchl
 fww_e:  in f_cmd
         ora a
         ret

@@ -90,6 +90,14 @@ int pcm_io_whole(const pcm_io_t *io)
     return (io->f && !io->have) || !io->size || *io->have >= io->size;
 }
 
+/* Файл ячейки закрывают без источника (ячейку освободили, а проба формата
+ * провалилась и источника нет): его кэш чтения - долой, иначе следующий
+ * fopen, получивший тот же FILE*, прочел бы заголовок прежнего файла. */
+void pcm_io_forget(const FILE *f)
+{
+    if (ioc_f == f) { ioc_f = 0; ioc_n = 0; }
+}
+
 void pcm_io_close(pcm_io_t *io)
 {
     if (ioc_f == io->f) { ioc_f = 0; ioc_n = 0; }   /* тот же FILE* может достаться другому файлу */
@@ -132,7 +140,7 @@ static int wav_read(pcm_src_t *s, int16_t *dst, int n)
         r /= fb;
         if (!r) break;
         for (i = 0; i < r * w->ch; i++)
-            dst[got * w->ch + i] = w->bits == 8 ? (int16_t)((buf[i] - 128) << 8)
+            dst[got * w->ch + i] = w->bits == 8 ? (int16_t)((buf[i] - 128) * 256)
                                                 : (int16_t)le16(buf + 2 * i);
         got += (int)r;
     }
@@ -164,7 +172,12 @@ static int wav_open(const pcm_io_t *io0, pcm_src_t *s)
     w->io = *io0;
     if (io_get(&w->io, h, 12) || memcmp(h, "RIFF", 4) || memcmp(h + 8, "WAVE", 4)) { free(w); return -1; }
     while (io_get(&w->io, c, 8) == 0) {
-        long sz = (long)le32(c + 4);
+        /* Размер куска - 32 разряда без знака, а long на ESP - тоже 32 со
+         * знаком: FFFFFFF8 стал бы -8, и переход через кусок вернул бы на его
+         * заголовок (вечный цикл); FFFFFFFF в data (WAV из конвейера) - «нет
+         * данных». Больше гигабайта не бывает. */
+        uint32_t usz = le32(c + 4);
+        long sz = usz > 0x3FFFFFFFUL ? 0x3FFFFFFFL : (long)usz;
         if (!memcmp(c, "fmt ", 4) && sz >= 16) {
             if (io_get(&w->io, fmt, 16)) break;
             if (le16(fmt) != 1) break;                      /* только PCM */

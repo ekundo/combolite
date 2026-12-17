@@ -17,6 +17,7 @@
 
 #include "vchan.h"
 #include "link.h"
+#include "hangwd.h"
 #include "combo.h"
 
 #include "freertos/FreeRTOS.h"
@@ -50,6 +51,7 @@ static void vchan_task(void *arg)
     if (esp_timer_create(&ta, &timer) != ESP_OK) timer = 0;
     for (;;) {
         now = link_ms();
+        hangwd_beat(HW_VCHAN);
         r = vchan_poll(now);
         on = r > 0;
         if (on != had) {

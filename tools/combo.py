@@ -103,30 +103,58 @@ EMPTY = hashlib.sha256(b'').hexdigest()
 
 class Board:
     def __init__(self, secret):
+        self.secret = secret
         self.c = http.client.HTTPConnection(HOST, PORT, timeout=180)
+        self.login()
+
+    def login(self):
+        """Взять новый вызов. Ключ сессии считается на месте, по проводу не идёт."""
         self.c.request('GET', '/api/challenge')
         r = self.c.getresponse()
+        body = r.read()
         if r.status != 200:
             raise SystemExit('вызов не получен: %d — на плате не задан секрет?'
                              % r.status)
-        self.nonce = json.loads(r.read())['nonce']
-        self.key = hmac.new(secret.encode(), bytes.fromhex(self.nonce),
+        self.nonce = json.loads(body)['nonce']
+        self.key = hmac.new(self.secret.encode(), bytes.fromhex(self.nonce),
                             hashlib.sha256).digest()
         self.seq = 0
 
-    def go(self, method, path, body=b''):
+    def _once(self, method, path, body):
         self.seq += 1
         h = hashlib.sha256(body).hexdigest() if body else EMPTY
         msg = '\n'.join([self.nonce, str(self.seq), method, path, h])
         mac = hmac.new(self.key, msg.encode(), hashlib.sha256).hexdigest()
         head = {'X-Combo-Nonce': self.nonce, 'X-Combo-Seq': str(self.seq),
                 'X-Combo-Mac': mac}
+        if path.startswith('/api/ota'):
+            # Образ идёт в флеш потоком, а подпись покрывает его хеш: плата
+            # проверяет подпись по объявленному хешу ДО записи и сверяет его с
+            # посчитанным на лету в конце.
+            head['X-Combo-Sha256'] = h
         if body:
             head['Content-Length'] = str(len(body))
             head['Content-Type'] = 'application/octet-stream'
-        self.c.request(method, path, body=body or None, headers=head)
+        try:
+            self.c.request(method, path, body=body or None, headers=head)
+        except (BrokenPipeError, ConnectionResetError):
+            # Плата отказала по заголовкам и закрыла соединение, не дочитав тело:
+            # её ответ уже лежит в приёмном буфере.
+            pass
         r = self.c.getresponse()
         return r.status, r.read()
+
+    def go(self, method, path, body=b''):
+        """Запрос с подписью. Если плата вытеснила сессию из своей таблицы (её
+        держит четыре записи), она отвечает 401 «no live session»: берём новый
+        вызов и повторяем запрос один раз."""
+        st, out = self._once(method, path, body)
+        if st == 401 and b'no live session' in out:
+            self.c.close()
+            self.c = http.client.HTTPConnection(HOST, PORT, timeout=180)
+            self.login()
+            st, out = self._once(method, path, body)
+        return st, out
 
 
 # Коды кристаллов (fw/jtag.h) и страницы флеша конфигурации, DS-02056.
@@ -486,6 +514,9 @@ def main():
             if 'iheap' in d:
                 print('внутри     %d, минимум %d, кусок %d'
                       % (d['iheap'], d.get('iheap_min', 0), d.get('iheap_big', 0)))
+            if d.get('sd_wd') and d['sd_wd'][0]:
+                print('сторож SD  опросов без ответа %d, случаев, когда карта замолчала: %d%s'
+                      % (d['sd_wd'][0], d['sd_wd'][2], '  (КАРТА ЗАМОЛЧАЛА)' if d['sd_wd'][2] else ''))
             if 'main_stack_min' in d:
                 print('стек main  запас не меньше %d байт%s' % (d['main_stack_min'],
                       '  (МАЛО: переполнение рушит соседние структуры)' if d['main_stack_min'] < 1024 else ''))
