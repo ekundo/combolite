@@ -1,0 +1,57 @@
+; Подписи и строки CLAUDE.COM. tools/mkstr.py переводит их в CP866
+; (sw/clastr.inc). Куски JSON - здесь же: asm80 не пишет кавычку внутри строки.
+
+; строка меню
+v_bar1  = Разговор
+v_bar2  = Справка
+
+; выпадающие списки
+v_m11   = Новый разговор       УС+L
+v_m12   = Прервать ответ       УС+4
+v_m13   = Выход в ОС           УС+Q
+v_m21   = Клавиши...           УС+1
+v_m22   = О программе
+
+; строка состояния
+v_sidle = готов
+v_sdial = соединение...
+v_swait = отвечает...
+v_back  = назад
+
+; окна
+v_tkeys = Клавиши
+v_keys  = ВК - спросить; АР2 - стереть строку\nВлево, вправо, Home, ЗБ, СТР - правка\nВверх, вниз - история ввода\nУС+вверх, вниз - лента назад и вперёд на строку\nУС+влево, вправо - на страницу\nУС+L - новый разговор; УС+4 - прервать ответ\nУС+5 - меню; УС+1 - эта справка; УС+Q - в ОС
+v_tabout = О программе
+v_about = CLAUDE - разговор с Claude (Anthropic)\nчерез Wi-Fi модем, порты 28h-2Dh\nComboLite, 2026
+
+; в ленте
+v_nokey = Нет ключа: строка KEY sk-ant-... в CLAUDE.INI
+v_hello = Спрашивайте и жмите ВК. УС+L - новый разговор, УС+1 - клавиши
+v_busy  = Дождитесь ответа или прервите: УС+4
+v_new   = Новый разговор
+v_drop  = Начало разговора забыто: не влезает в память
+v_fail  = Нет связи:
+v_noans = Ответа нет
+v_apierr = Ошибка API:
+v_http  = Ошибка HTTP
+v_again = Вопрос остался в истории ввода: стрелка вверх
+v_maxtok = Ответ обрезан: кончился max_tokens
+v_refuse = Claude не стал отвечать на это
+v_cut   = Прервано
+
+; JSON запроса и ответа
+j_b1    = {"model":"
+j_b2    = ","max_tokens":2048,"stream":true,"thinking":{"type":"disabled"},"cache_control":{"type":"ephemeral"},"system":"
+j_sys   = You are Claude, talking with a user of a Vector-06C, a Soviet 8-bit home computer from 1987, on an 80-column text screen. Reply in plain text: no Markdown, no tables, no emoji. The font has only Latin and Cyrillic letters, digits and common punctuation. Keep replies short unless asked for more. Reply in the language the user writes in.
+j_b3    = ","messages":[
+j_b4    = ]}
+j_user  = {"role":"user","content":"
+j_ass   = {"role":"assistant","content":"
+j_end   = "},
+w_delta = "type":"content_block_delta"
+w_mdelta = "type":"message_delta"
+w_errev = "type":"error"
+w_text  = "text":"
+w_maxt  = "stop_reason":"max_tokens"
+w_refu  = "stop_reason":"refusal"
+w_msg   = "message":"

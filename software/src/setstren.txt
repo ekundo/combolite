@@ -1,0 +1,169 @@
+; SETUP.COM labels in English (same labels as sw/setstr.txt). tools/mkstr.py
+; turns them into CP866 (sw/setstren.inc). Select with LANG in sw/setup.asm.
+; Help lines (h_*) are at most 78 characters.
+
+s_title = ComboLite - board setup
+s_hint  = \^\v\<\> ТАБ page ВК pick F1 help F2 reset F3 рус F4 save АР2 exit
+
+; pages
+t_0 = Boot
+t_3 = Sound
+t_4 = Devices
+t_7 = Network
+t_8 = Exit
+
+; row labels
+l_boot  = Source
+l_auto  = Autostart after loading
+l_kdv1  = \s\sreset from image on \kВВОД+БЛК\k
+l_kds1  = \s\ssave to image
+l_kd1   = \s\simage
+l_sys   = \s\ssystem area (.fdd image)
+l_ord   = Boot order
+l_key   = While holding
+l_sp    = \s
+l_auth  = Author: Evgeny Kundo, 2026
+l_add   = Add rule
+l_addr  = \s\sadd rule
+l_adddev = New rule: device
+l_vga   = \s\smode
+l_v0    = \s\schannel A
+l_v1    = \s\schannel B
+l_v2    = \s\schannel C
+l_v3    = \s\svolume
+l_v4    = Speaker (PC0)
+l_v5    = \s\sleft
+l_v6    = \s\sright
+l_cpy   = Copier (port 3Eh)
+l_dfdc  = Floppy (ВГ93)
+l_dk1   = Quasi-disk 10h
+l_dk2   = Quasi-disk 11h
+l_dide  = Hard disk (IDE)
+l_day   = AY
+l_vi53  = Timer
+l_dmir  = VGA output (RAM mirror)
+l_dblt  = \s\sblitter
+l_cable = \s\sfloppy cable
+l_swap  = \s\sdrive order
+l_rdy   = \s\sfloppy ready
+l_pc    = \s\swrite precompensation (steps)
+l_pc44  = \s\sprecompensation from track 44
+l_vfdl  = \s\svirtual
+l_vfdf  = \s\simage
+l_dmouse = Mouse
+l_dpcm  = PCM
+l_mouse = \s\sleft-handed
+l_wifi  = Wi-Fi
+l_ssid  = \s\snetwork name
+l_wpass = \s\spassword
+l_dav   = WebDAV (card over network)
+l_duser = \s\suser
+l_dpass = \s\spassword
+l_wkey   = Web UI key
+l_asave = Save and exit (\kF4\k)
+l_acanc = Exit without saving (\kАР2\k)
+l_adef  = Factory defaults (\kF2\k)
+
+; values
+v_off  = off
+v_on   = on
+v_wno   = (not set)
+v_knew  = (create new...)
+v_kdone = created
+v_wyes  = ********
+v_none = (none)
+v_dnon = (nothing)
+d_0 = Quasi-disk 10h
+d_1 = Hard disk
+d_2 = Floppy
+d_3 = Network
+d_4 = ROM module
+d_5 = Tape
+d_6 = Quasi-disk 11h
+d_7 = File from card...
+b_0 = Built-in ROM
+b_1 = Board ROM
+b_2 = Board ROM
+g_0 = Q50: 1280x1024, 5:4, 50 Hz
+g_1 = W60: 1440x900, 16:10, 60 Hz
+g_2 = Q60: 1280x1024, 5:4, 60 Hz
+r_0 = Pin 34
+r_1 = Index
+r_2 = Always
+c_0 = Shugart
+c_1 = PC, twisted
+o_0 = Normal
+o_1 = Swapped
+f_0 = None
+f_1 = A:
+f_2 = B:
+
+; help lines
+h_boot  = Machine ROM: no AR2 entry; run SETUP.COM from disk/web UI
+h_auto  = After loading the board presses RESET and starts the program
+h_kdv   = \kВВОД+БЛК\k on keyboard reloads the quasi-disk from its image
+h_kds   = Changes of this quasi-disk are saved to its image on the card
+h_kd1   = .edd image from the card for quasi-disk 10h. \kВК\k - pick
+h_kd2   = .edd image from the card for quasi-disk 11h. \kВК\k - pick
+h_sys   = First 80 sectors of .fdd: the OS boots from them. \kВК\k - pick
+h_ord   = \k\<, \>\k - slot of the device. \kВК\k - enable or disable
+h_key   = \k\<, \>\k - device, \kВК\k - delete rule. \kАР2\k is always setup
+h_add   = \kВК\k - new rule: keys first, then the device
+h_vga   = VGA output mode. A new mode applies after leaving setup
+h_vol   = Volume 0..15, \< and \> - a test sound plays at once
+h_vi53  = Board VI53 timer: off - the machine makes timer and sound
+h_cpy   = Copier (port 3Eh): moves data between board devices
+h_dev   = \kВК\k - enable or disable the device on the bus
+h_cable = Cable pins: Shugart or PC twisted (3.5" drive with DS0, DS1)
+h_swap  = A: and B: swapped, for a 3.5" drive hard-wired to DS1
+h_rdy   = Where ВГ93 takes ready from: pin 34, index or always ready
+h_pc    = Write precompensation, steps of 62.5 ns (0 - off)
+h_pc44  = Precompensation from track 44 only
+h_vfdl  = Virtual floppy instead of A: or B:
+h_vfdf  = .fdd image of the virtual floppy. \kВК\k - pick from a list
+h_dmouse = USB mouse: when off, programs see no mouse
+h_dpcm  = PCM player (music, game sounds): off - nothing plays
+h_mouse = Left and right mouse buttons are swapped
+h_wifi  = A listed or own network. Applied on \kF4\k
+h_wpass = Network password: \kВК\k - type again. The board never shows it
+h_dav   = Card access over WebDAV
+h_duser = WebDAV login name. Saved after \kF4\k
+h_dpass = WebDAV password: \kВК\k - type it. Needs the name too
+h_wkey   = Web UI key: \kВК\k - create new, shown once
+h_asave = Write the changes to the board and restart the machine
+h_acanc = Leave without saving: press \kАР2\k twice if there are changes
+h_adef  = All values back to factory (save with \kF4\k)
+
+; messages
+m_read   = Reading board settings...
+m_nobrd  = No ComboLite board: ports 28h-2Dh are silent. Reset machine.
+m_noesp  = The board does not answer. Reset the machine.
+m_noans  = The board did not answer. Reset machine.
+m_saving = Writing to the board...
+m_err    = The board refused: check the values. Not saved
+m_davp   = WebDAV needs a name and a password. Not saved
+m_chg    = Changes: \kF4\k - save, \kАР2\k again - leave without saving
+m_bye    = Restarting the machine...
+m_noexit = The board did not answer. Reset the machine: \kВВОД+СБР\k
+m_tape   = Tape is the loader's last resort: it cannot be switched off
+m_dis    = Unavailable: the boot source is the built-in ROM
+m_disdev = Unavailable: the device is off
+m_other  = (other network...)
+t_ssid  = Network name
+t_pass  = Network password
+t_duser = WebDAV user
+t_dpass = WebDAV password
+t_key   = Press keys at random
+t_keyshow = New key, write it down
+p_in    = ВК accept   АР2 cancel   ЗБ erase
+p_keyc  = АР2 cancel
+p_keyo  = ВК save   АР2 cancel
+m_list   = Reading image list...
+m_nofile = No images: an SD card is needed
+m_next  = Next: pick device or program
+m_back  = Back to keys
+m_defs   = Factory values. \kF4\k - save
+p_hint   = ВК pick   АР2 cancel
+
+; help (F1)
+s_help = ComboLite board setup. The board stores the settings.\n\kВК\k - pick from a list, enable or disable.\n\kТАБ\k, \kЗБ\k - next and previous page.\n\n\kF2\k - factory values.\n\kF3\k - language (Russian/English).\n\kF4\k - write to the board and restart the machine.\n\kАР2\k - leave without saving (twice if there are changes).
