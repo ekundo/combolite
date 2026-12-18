@@ -145,6 +145,7 @@
 #define ST_QUIET    0x20        /* процессор молчит дольше порога: писать можно */
 #define ST_CPU_SEEN 0x40        /* процессор трогал привод, липкий до C_SEEN_CLR */
 #define ST_EMU      0x40        /* rev5: винт ждёт ESP (EF_PEND, EF_DONE, EF_RESET) */
+#define ST_WOVF     0x10        /* rev5: запись регистра во время переноса блока отброшена, липкий до C_SEEN_CLR (на rev2-rev4 тут ST_LONG) */
 #define ST_ALIVE    0x80        /* всегда 1: отличить от оборванной линии */
 
 #define COMBO_SECTOR 512

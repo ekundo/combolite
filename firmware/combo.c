@@ -599,12 +599,45 @@ int combo_emu_regs(uint8_t r[8])
     return 0;
 }
 
+/* Запись регистра rev5. Посреди переноса блока ПЛИС её не исполняет (цикл
+ * регистра делит с переносом cyc_wdata, hdl/ide_remote.v), но больше и не
+ * теряет молча: поднимает липкий ST_WOVF. Поэтому: ждём конца переноса до
+ * записи (окно между проверкой и посылкой остаётся: другая задача может пустить
+ * перенос в эти микросекунды), после записи смотрим флаг и, если он поднят,
+ * снимаем его и повторяем запись, дождавшись конца переноса.
+ *
+ * Флаг мог поднять и чужой вызов; тогда наша запись уже исполнена, и повтор
+ * дублирует её. Для combo_emu_error повтор безвреден, для combo_emu_post тоже,
+ * кроме записи с EMU_GO (сбрасывает указатель буфера): она дублируется лишь
+ * при двойном совпадении двух задач внутри одного переноса.
+ * Возврат: 0, -1 — нет связи, -2 — запись отброшена и после трёх попыток. */
+static int emu_reg_write(uint8_t reg, uint16_t value)
+{
+    int tries;
+
+    for (tries = 0; tries < 3; tries++) {
+        uint8_t s = 0;
+
+        /* перенос блока 256 слов — не дольше 200 мкс, берём вдесятеро */
+        if (combo_wait(ST_BLK, 0, 2000, 0) < 0) return -1;
+        link_select();
+        link_xfer(C_REG_WR | (reg & 7));
+        link_xfer((uint8_t)(value & 0xFF));
+        link_xfer((uint8_t)(value >> 8));
+        link_deselect();
+        if (combo_wait(ST_CYC, 0, 10000, &s) < 0) return -1;
+        if (!(s & ST_WOVF)) return 0;
+        combo_seen_clear();
+    }
+    return -2;
+}
+
 int combo_emu_post(uint8_t status, uint8_t act)
 {
-    return combo_reg_write(7, (uint16_t)(status | (act << 8)));
+    return emu_reg_write(7, (uint16_t)(status | (act << 8)));
 }
 
 int combo_emu_error(uint8_t err)
 {
-    return combo_reg_write(1, err);
+    return emu_reg_write(1, err);
 }

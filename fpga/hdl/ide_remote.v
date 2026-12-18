@@ -581,6 +581,16 @@ reg        blk_wr;
 reg        blk_expl;
 wire       blk_busy = (blk_state != B_IDLE);
 
+// rev5: запись регистра (0x20|N) во время переноса блока не исполняется: цикл
+// регистра и перенос делят cyc_start/cyc_wr/cyc_wdata, а перенос ходит в
+// статику, и ide_emu.v такой цикл не увидел бы. Раньше она пропадала молча.
+// Теперь отброшенная запись поднимает липкий q_ovf — разряд 4 состояния,
+// снимается командой 0x34, — и прошивка (fw/combo.c, emu_reg_write) повторяет
+// запись после переноса. Очередь с исполнением на выходе из переноса в
+// кристалл не влезла: +18 SLICE при запасе 8 (Diamond rev5-57q, 17.12.2026),
+// ветка rev5-hdl-queue-nofit.
+reg        q_ovf;
+
 // ------------------------------------------------------------- буфер сектора
 // Два буфера по 256 слов — ДВА ОТДЕЛЬНЫХ массива, а не один с лишним разрядом
 // адреса. Так каждый остаётся однопортовым, и синтезатор кладёт его в блочную
@@ -648,7 +658,10 @@ assign      cyc_blk  = blk_busy;
 // шине. Разряды 6 и 5 были свободны и отданы согласованности с «Вектором»:
 // cpu_seen говорит «машина лазила на диск с тех пор, как вы смотрели», cpu_quiet
 // — «сейчас писать можно».
-wire [7:0] status = {1'b1, (EMU != 0) ? emu_attn : cpu_seen, cpu_quiet, rem_long,
+// rev5 (EMU): разряд 4 — q_ovf вместо rem_long. Арбитра в rev5 нет, rem_long
+// там никому не нужен, а прошивка, не знающая флага, разряд 4 не читает.
+wire [7:0] status = {1'b1, (EMU != 0) ? emu_attn : cpu_seen, cpu_quiet,
+                     (EMU != 0) ? q_ovf : rem_long,
                      rem_timeout, blk_busy, cyc_busy, rem_grant};
 
 // Счётчик тишины по SPI для сторожа. Обнуляется любым байтом и любым выбором.
@@ -880,7 +893,7 @@ always @(posedge clk) begin
             // Признак снимают ПЕРЕД тем, как читать диск: тогда поднявшийся к
             // концу чтения cpu_seen означает, что машина вмешалась именно
             // сейчас, и прочитанному верить нельзя.
-            C_SEEN_CLR: cpu_seen_clr <= 1'b1;
+            C_SEEN_CLR: begin cpu_seen_clr <= 1'b1; q_ovf <= 1'b0; end
             C_DIAG_CLR: diag_clr <= 1'b1;
             C_LATCH_ON:  latch_gate <= 1'b1;
             C_LATCH_OFF: latch_gate <= 1'b0;
@@ -1159,10 +1172,16 @@ always @(posedge clk) begin
             ms_n <= ms_n + 1'b1;
         end
 
+        // rev5: посреди переноса блока цикла регистра нет, и слово с cyc_wr не
+        // трогаем: cyc_wdata в это время держит байты записи статики
+        // (esp_mem.v, x_wdata), ещё не взятые переносом (tb_emu_race.v).
         P_WR_HI: begin
-            cyc_wdata <= {rx_data, wr_lo};
-            cyc_wr    <= 1'b1;
+            if (!(EMU && blk_busy)) begin
+                cyc_wdata <= {rx_data, wr_lo};
+                cyc_wr    <= 1'b1;
+            end
             cyc_start <= !(EMU && blk_busy);
+            if (EMU && blk_busy) q_ovf <= 1'b1;     // запись отброшена: не молча
             phase     <= P_CMD;
         end
 
@@ -1262,6 +1281,7 @@ always @(posedge clk) begin
         blk_we    <= 1'b0;
         blk_state <= B_IDLE;
         blk_wr    <= 1'b0;
+        q_ovf     <= 1'b0;
     end
     if (reset) begin
         latch_gate   <= 1'b0;   // уровни опытов: по сбросу — прежнее поведение

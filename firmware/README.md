@@ -97,7 +97,7 @@
 
 Кроме того, плата раз в сутки спрашивает раздачу готовых прошивок и предлагает обновление в веб-интерфейсе (`python3 tools/combo.py update` показывает, что выпущено). Манифест раздачи подписан ключом автора (ECDSA P-256), открытый ключ зашит в `pubkey.h`; манифест и образы сверяются по SHA-256. Для rev5 манифест называется `manifest-rev5.txt`; пока он не опубликован, проверка отвечает ошибкой, и обновляться нужно с компьютера, как описано выше.
 
-Образ ПЛИС заливается отдельно: `python3 tools/combo.py fpga fpga/bitstream/combolite.jed` ([fpga/README.md](../fpga/README.md)).
+Образ ПЛИС заливается отдельно: `python3 tools/combo.py fpga fpga/bitstream/combolite-7000HE.jed` ([fpga/README.md](../fpga/README.md)).
 
 ## Карта файлов
 

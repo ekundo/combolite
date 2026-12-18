@@ -116,15 +116,20 @@ end
 // ------------------------------------------------- карта изменённых блоков
 reg [15:0] kd_map = 16'd0;
 reg        kd_sel = 1'b0;
+// spi_slave берёт новый байт ответа и после последнего байта посылки (спад SCK
+// за восьмым фронтом, пока CS ещё низкий): за два байта карты приходит третий
+// kd_load. Он гасил байт 0 вторично, и отметка, пришедшая между вторым и
+// третьим, терялась. После второго kd_load гасить больше нечего (tb_emu_race.v).
+reg        kd_over = 1'b0;
 assign kd_byte = kd_sel ? kd_map[15:8] : kd_map[7:0];
 wire [15:0] kd_set = kd_mark ? (16'd1 << kd_idx) : 16'd0;
-wire [15:0] kd_clr = !kd_load ? 16'd0 : kd_sel ? 16'hFF00 : 16'h00FF;
+wire [15:0] kd_clr = (!kd_load || kd_over) ? 16'd0 : kd_sel ? 16'hFF00 : 16'h00FF;
 always @(posedge clk) begin
-    if (por) begin kd_map <= 16'd0; kd_sel <= 1'b0; end
+    if (por) begin kd_map <= 16'd0; kd_sel <= 1'b0; kd_over <= 1'b0; end
     else begin
         kd_map <= (kd_map & ~kd_clr) | kd_set;
-        if (kd_start)     kd_sel <= 1'b0;
-        else if (kd_load) kd_sel <= ~kd_sel;
+        if (kd_start)     begin kd_sel <= 1'b0; kd_over <= 1'b0; end
+        else if (kd_load) begin kd_sel <= ~kd_sel; if (kd_sel) kd_over <= 1'b1; end
     end
 end
 endmodule

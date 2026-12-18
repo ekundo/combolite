@@ -872,7 +872,7 @@ ESP прошивает ПЛИС по JTAG через свои выводы IO4-I
 
 С компьютера:
 
-    python3 tools/combo.py fpga fpga/bitstream/combolite.jed
+    python3 tools/combo.py fpga fpga/bitstream/combolite-7000HE.jed    # или -7000HC.jed, по кристаллу на плате
     python3 tools/combo.py ota firmware/esp32/build-rev5/combolite.bin
     python3 tools/combo.py ota firmware/esp32/build-rev5/www.bin
 

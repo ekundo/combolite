@@ -183,6 +183,10 @@ function [3:0] dm_put(input [3:0] w, input odd, input [1:0] v);
     dm_put = odd ? {v, w[1:0]} : {w[3:2], v};
 endfunction
 reg        full0 = 1'b1, full1 = 1'b1;
+// full выставлен посреди кадра (слой включили или сняли, задание потеряно,
+// пауза): строки до этого места в нем уже прошли без full, и строка 255 его
+// не гасит - снимок этой четности снимется целиком еще раз со строки 0
+reg        nc0 = 1'b0, nc1 = 1'b0;
 reg        mk_pend = 1'b0;
 reg  [7:0] mk_row = 8'd0;
 
@@ -382,7 +386,7 @@ always @(posedge clk) begin
             em_pend <= 1'b0;
         end
         if (em_stb) begin em_pend <= 1'b1; em_r <= em_row; end
-        if (pause) begin full0 <= 1'b1; full1 <= 1'b1; end
+        if (pause) begin full0 <= 1'b1; full1 <= 1'b1; nc0 <= 1'b1; nc1 <= 1'b1; end
         bl_on_q <= bl_on; bl_page_q <= bl_page;
         // горизонтальная прокрутка снимка: по лучу — на строке перед картинкой
         // (как port_a в ah_r), в двойном буфере — в начале прохода
@@ -391,14 +395,19 @@ always @(posedge clk) begin
         end
         // включение и выключение слоя — весь экран заново; смена страницы —
         // только строки, которые пометила ESP (em)
-        if (bl_on != bl_on_q) begin full0 <= 1'b1; full1 <= 1'b1; end
+        if (bl_on != bl_on_q) begin
+            full0 <= 1'b1; full1 <= 1'b1;
+            // по лучу кадр идет всегда, в режиме - только пока идет проход; иначе
+            // следующий проход начнется со строки 0 и возьмет все строки сам
+            if (!db || sw_on) begin if (cp) nc1 <= 1'b1; else nc0 <= 1'b1; end
+        end
 
         // ---- двойная буферизация
         if (db_on && !db) begin
             // вход: показываем то, что выборка показывает сейчас, и сразу проход
             // по целым снимкам (шапка: задание при переключении)
             db <= 1'b1; db_par <= f_par; pr_pend <= 1'b1; sw_on <= 1'b0;
-            full0 <= 1'b1; full1 <= 1'b1;
+            full0 <= 1'b1; full1 <= 1'b1; nc0 <= 1'b0; nc1 <= 1'b0;
             need_go <= bl_on;                       // вход — тоже «кадр готов»
         end
         else if (!db_on && db) begin
@@ -431,7 +440,8 @@ always @(posedge clk) begin
         if (psh) begin
             if (psh_y == 8'd0 && !db) begin done_par <= psh_p; bl <= 9'd0; end
             if (psh_y == 8'd255) begin
-                if (psh_p) full1 <= 1'b0; else full0 <= 1'b0;
+                if (psh_p) begin if (nc1) nc1 <= 1'b0; else full1 <= 1'b0; end
+                else       begin if (nc0) nc0 <= 1'b0; else full0 <= 1'b0; end
             end
             if (!j_v || start) begin
                 j_v <= 1'b1; j_y <= psh_y; j_r <= psh_r; j_c <= take;
@@ -440,6 +450,7 @@ always @(posedge clk) begin
                 // задание потеряно: весь снимок этой чётности — заново
                 late <= (&late) ? late : late + 8'd1;
                 if (psh_p) full1 <= 1'b1; else full0 <= 1'b1;
+                if (psh_y != 8'd255) begin if (psh_p) nc1 <= 1'b1; else nc0 <= 1'b1; end
                 if (psh_y == 8'd255) begin
                     ok_seq <= ok_seq + 8'd1; ok_par <= psh_p; ok_bad <= 1'b1; cur_bad <= 1'b0;
                 end
