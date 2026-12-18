@@ -150,6 +150,96 @@ static int wr_all(int s, const void *buf, size_t n)
     return 0;
 }
 
+/* Отправка файла len байт из f. Чтение с SD (около 6 мс на 4 КБ под нагрузкой Wi-Fi)
+ * шло между отправками, сокет простаивал: 427 против 939 КБ/с из ОЗУ. Большой файл
+ * (>= PF_MIN) читает отдельная задача на шаг вперёд (кольцо из четырёх буферов в
+ * PSRAM), эта задача отправляет: 616-673 КБ/с. Стек задачи 6 КБ внутренней кучи
+ * живёт только на время передачи, одновременно такая одна (сервер однопоточный).
+ * pad: недочитанное дополнить 0xE5 (длина уже объявлена); иначе вернуть -1. */
+#define PF_MIN (24 * 1024)
+#define PF_CK 8192
+#ifndef PF_CORE
+#define PF_CORE tskNO_AFFINITY      /* ядро задачи чтения: 0, 1 или любое */
+#endif
+#ifdef ESP_PLATFORM
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/semphr.h"
+typedef struct { FILE *f; uint8_t *buf[4]; size_t len[4]; long left; int short_read;
+                 SemaphoreHandle_t full, empty, done; volatile int abort; } pf_t;
+static void pf_reader(void *a)
+{
+    pf_t *p = a;
+    for (int i = 0; p->left > 0; i = (i + 1) & 3) {
+        xSemaphoreTake(p->empty, portMAX_DELAY);
+        if (p->abort) break;
+        size_t k = p->left < PF_CK ? (size_t)p->left : PF_CK;
+        size_t got = fread(p->buf[i], 1, k, p->f);
+        if (got < k) { memset(p->buf[i] + got, 0xE5, k - got); p->short_read = 1; }
+        p->len[i] = k; p->left -= (long)k;
+        xSemaphoreGive(p->full);
+    }
+    xSemaphoreGive(p->done);
+    vTaskDelete(NULL);
+}
+#endif
+
+static int send_file(int s, FILE *f, long len, int pad)
+{
+    uint8_t *b;
+#ifdef ESP_PLATFORM
+    if (len >= PF_MIN) {
+        pf_t *p = calloc(1, sizeof *p);
+        int ok = p != NULL;
+        if (ok) {
+            p->f = f; p->left = len;
+            p->full = xSemaphoreCreateCounting(4, 0);
+            p->empty = xSemaphoreCreateCounting(4, 4);
+            p->done = xSemaphoreCreateBinary();
+            for (int i = 0; i < 4; i++)
+                if (!(p->buf[i] = heap_caps_malloc(PF_CK, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT))) ok = 0;
+            if (!p->full || !p->empty || !p->done) ok = 0;
+        }
+        if (ok && xTaskCreatePinnedToCore(pf_reader, "pfrd", 6144, p, 5, NULL, PF_CORE) == pdPASS) {
+            int rc = 0;
+            for (long left = len; left > 0 && rc == 0; ) {
+                int i = (int)((len - left) / PF_CK) & 3;
+                xSemaphoreTake(p->full, portMAX_DELAY);
+                if (wr_all(s, p->buf[i], p->len[i]) < 0) rc = -1;
+                left -= (long)p->len[i];
+                xSemaphoreGive(p->empty);
+            }
+            p->abort = 1; xSemaphoreGive(p->empty);
+            xSemaphoreTake(p->done, portMAX_DELAY);
+            if (p->short_read && !pad) rc = -1;
+            for (int i = 0; i < 4; i++) free(p->buf[i]);
+            vSemaphoreDelete(p->full); vSemaphoreDelete(p->empty); vSemaphoreDelete(p->done);
+            free(p);
+            return rc;
+        }
+        if (p) {
+            for (int i = 0; i < 4; i++) free(p->buf[i]);
+            if (p->full) vSemaphoreDelete(p->full);
+            if (p->empty) vSemaphoreDelete(p->empty);
+            if (p->done) vSemaphoreDelete(p->done);
+            free(p);
+        }
+        /* нет памяти или задачи: обычным путём ниже */
+    }
+#endif
+    b = srv_buf;
+    while (len > 0) {
+        size_t k = len > SRV_BUF ? SRV_BUF : (size_t)len, got = fread(b, 1, k, f);
+        if (got < k) {
+            if (!pad) return -1;
+            memset(b + got, 0xE5, k - got);
+        }
+        if (wr_all(s, b, k) < 0) return -1;
+        len -= (long)k;
+    }
+    return 0;
+}
+
 /* keep — оставляем ли соединение открытым. Заявленное в заголовке должно
  * совпадать с тем, что мы сделаем на самом деле, иначе клиент будет ждать
  * следующий ответ в сокете, который мы закрыли. */
@@ -341,7 +431,6 @@ static int ui_now(const http_cfg_t *cfg)
 static void serve_file(int s, int keep, const http_cfg_t *cfg, const char *path)
 {
     char full[PATH_MAX_ + 64];
-    uint8_t *buf = srv_buf;
     FILE *f;
     long len;
 
@@ -382,18 +471,14 @@ static void serve_file(int s, int keep, const http_cfg_t *cfg, const char *path)
         }
         snprintf(extra, sizeof extra, "ETag: %s\r\nCache-Control: no-cache\r\n", et);
         if (say(s, keep, 200, "OK", mime(full), len, extra) == 0) {
-            size_t k;
-            while ((k = fread(buf, 1, FILE_CHUNK, f)) > 0)
-                if (wr_all(s, buf, k) < 0) break;
+            send_file(s, f, len, 0);
         }
         fclose(f);
         return;
     }
 
     if (say(s, keep, 200, "OK", mime(full), len, 0) == 0) {
-        size_t k;
-        while ((k = fread(buf, 1, FILE_CHUNK, f)) > 0)
-            if (wr_all(s, buf, k) < 0) break;
+        send_file(s, f, len, 0);
     }
     fclose(f);
 }
@@ -1197,12 +1282,7 @@ static int __attribute__((noinline)) api_sd_get(int fd, int keep, const char *qu
         fclose(f);
         return -1;
     }
-    while (len > 0) {
-        size_t k = len > SRV_BUF ? SRV_BUF : (size_t)len, got = fread(srv_buf, 1, k, f);
-        if (got < k) memset(srv_buf + got, 0xE5, k - got);
-        if (wr_all(fd, srv_buf, k) < 0) { fclose(f); return -1; }
-        len -= (long)k;
-    }
+    if (send_file(fd, f, len, 1) < 0) { fclose(f); return -1; }
     fclose(f);
     return keep ? 0 : -1;
 }
@@ -1345,6 +1425,12 @@ static void __attribute__((noinline)) api_sd_put(int fd, int keep, const char *q
      * — морда пересоберёт сама после пачки правок) */
     if (r.off == 0 && fdd_image_path(p) && !strstr(query, "norescan=1") && stat(full, &st) != 0) rescan = 1;
     o.flush = rescan;
+#ifndef ESP_PLATFORM
+    {   /* стенд: карта на плате пишет кусок ~100 мс, на маке мгновенно, и гонки по времени не видны (tools/test_nonblock.py) */
+        const char *d = getenv("COMBO_PUT_DELAY_MS");
+        if (d) usleep((useconds_t)atoi(d) * 1000);
+    }
+#endif
     o.end = SDPUT_BUSY;                 /* fold_change не взял замок: op_put не вызывался */
     if (!strncmp(p, "/fdd/", 5)) fold_change(op_put, &o, 0, 0, rescan);
     else op_put(&o);
@@ -2447,48 +2533,203 @@ static int dispatch(int fd, int keep, const http_cfg_t *cfg,
     return keep ? 0 : -1;
 }
 
-int http_request(int fd, const http_cfg_t *cfg)
-{
-    /* static: цикл сервера однопоточный (serve.c), http_request не вложен сам в себя. На стеке главной задачи эти
-     * ~2,4 КБ делали кадр 3,6 КБ, и с -O2 запись по WebDAV переполняла 8 КБ (16.12.2026). */
-    static char hdr[HDR_MAX + 1];
-    char *body, *line, *path, *query, *qmark, *ver;
-    uint8_t body_hash[SHA256_SIZE], *bodybuf = 0;
-    size_t got = 0, body_have = 0;
-    long body_len = 0;
-    int keep = 1;
+/* ------------------------------------------------- неблокирующий приём запроса
+ *
+ * Прежде http_request читал заголовок и тело блокирующим recv: пока клиент А
+ * досылал тело заливки (SO_RCVTIMEO 5 с на вызов, RD_MAX_S 60 с на тело), весь
+ * однопоточный сервер стоял, и прочие клиенты ждали секунды (18.12.2026: ответы
+ * по 5-100 с и «request failed, close» при нескольких заливках на SD).
+ *
+ * Теперь цикл (serve.c) копит запрос на соединение сам: http_rq_feed читает
+ * сокет только тем, что уже в нём лежит (MSG_DONTWAIT), и возвращает 1, когда
+ * запрос можно отдавать обработчику, не ожидая сети:
+ *   - заголовок принят целиком;
+ *   - тело до HTTP_MAX_BODY (все JSON-вызовы, части заливок на SD, малые PUT
+ *     WebDAV) лежит в буфере целиком. Буфер берётся, когда стал известен
+ *     Content-Length, и из PSRAM (big_alloc);
+ *   - потоковые тела (OTA, PUT WebDAV больше предела или chunked) начинаются с
+ *     готового заголовка, а остаток обработчик по-прежнему дочитывает
+ *     блокирующе (rd_all, RD_MAX_S).
+ * Состояние запроса живёт, пока запрос принимается: после ответа serve.c
+ * освобождает его (http_rq_free), и простаивающее keep-alive-соединение не
+ * держит ничего. */
+#define RQ_HDR_MAX_S   20               /* заголовок целиком за столько секунд с первого байта */
+#define RQ_BODY_BUDGET (96 * 1024)      /* тел, принимаемых одновременно (PSRAM) */
 
-    /* Заголовок читаем до пустой строки. Соединение может молчать — браузер
-     * открывает их впрок, — поэтому на приёме стоит таймаут, выставленный
-     * вызывающим: без него одно такое соединение застопорило бы весь цикл. */
-    {   uint32_t h0 = now_s();
+enum { RQ_HDR, RQ_BODY, RQ_WAIT, RQ_READY };
+
+struct http_rq {
+    uint32_t t0;            /* первый байт запроса; в теле -- конец заголовка */
+    size_t   got;           /* байт в hdr (заголовок и прихваченное за ним тело) */
+    size_t   hlen;          /* длина заголовка с \r\n\r\n; 0, пока не принят */
+    long     body_len;
+    uint8_t *bodybuf;       /* тело целиком (big_alloc) или 0 */
+    size_t   body_got;
+    int      mode;
+    int      err;           /* errno последней ошибки приёма, 0 -- клиент закрыл (журнал) */
+    char     hdr[HDR_MAX + 1];
+};
+
+static size_t rq_inflight;              /* байт в bodybuf у всех соединений */
+
+http_rq_t *http_rq_new(uint32_t now)
+{
+    http_rq_t *q = big_alloc(sizeof *q);
+    if (!q) return 0;
+    memset(q, 0, offsetof(http_rq_t, hdr));
+    q->t0 = now;
+    return q;
+}
+
+static void rq_drop_body(http_rq_t *q)
+{
+    if (!q->bodybuf) return;
+    rq_inflight -= (size_t)q->body_len;
+    free(q->bodybuf);
+    q->bodybuf = 0;
+}
+
+void http_rq_free(http_rq_t *q)
+{
+    if (!q) return;
+    rq_drop_body(q);
+    free(q);
+}
+
+/* Ждёт памяти под тело: serve.c не опрашивает сокет, но зовёт feed каждый виток. */
+int http_rq_waiting(const http_rq_t *q) { return q && q->mode == RQ_WAIT; }
+
+/* Сколько секунд запросу уже ждут: в заголовке -- с первого байта, в теле и в
+ * ожидании памяти -- с конца заголовка. Часы свои, а не витка цикла: serve.c
+ * читает время один раз на виток, а обработчики соседей идут по 0,1-3 с (запись
+ * на SD), и время витка отстаёт от метки, поставленной в rq_take_body. Разность
+ * беззнаковых тогда выходила огромной, и запрос, у которого тело ещё шло,
+ * считался просроченным (18.12.2026: обрывы при 2-6 заливках по keep-alive). */
+int http_rq_age(const http_rq_t *q)
+{
+    int32_t d = (int32_t)(now_s() - q->t0);
+    return d < 0 ? 0 : d;
+}
+
+/* 1 -- срок вышел: заголовок не принят за RQ_HDR_MAX_S с первого байта, тело --
+ * за RD_MAX_S с конца заголовка. */
+int http_rq_expired(const http_rq_t *q)
+{
+    if (!q || q->mode == RQ_READY) return 0;
+    return http_rq_age(q) > (q->mode == RQ_HDR ? RQ_HDR_MAX_S : RD_MAX_S);
+}
+
+int http_rq_mode(const http_rq_t *q) { return q ? q->mode : -1; }
+/* Для журнала: режим приёма (0-3), принято байт, errno, возраст, одним словом на два числа. */
+int http_rq_diag(const http_rq_t *q, int *b)
+{
+    *b = (q->err << 16) | (http_rq_age(q) & 0xFFFF);
+    return (q->mode << 24) | (int)((q->mode == RQ_BODY ? q->body_got : q->got) & 0xFFFFFF);
+}
+int http_rq_empty(const http_rq_t *q) { return !q || q->got == 0; }
+
+/* Content-Length и «потоковость» запроса по принятому заголовку. */
+static int rq_classify(http_rq_t *q)
+{
+    const char *p, *end = q->hdr + q->hlen;
+    const char *t = strchr(q->hdr, ' ');        /* цель запроса */
+
+    q->body_len = 0;
+    for (p = q->hdr; p < end; p++)
+        if ((*p == 'C' || *p == 'c') && p != q->hdr && p[-1] == '\n' &&
+            !strncasecmp(p, "Content-Length:", 15))
+            q->body_len = strtol(p + 15, 0, 10);
+    if (!t) return 0;
+    t++;
+    /* OTA и PUT WebDAV (большой или chunked) текут кусками прямо в обработчик. */
+    if (!strncmp(q->hdr, "POST ", 5) && !strncmp(t, "/api/ota", 8)) return 1;
+    if (!strncmp(t, "/dav", 4) && (t[4] == ' ' || t[4] == '/' || t[4] == '?') &&
+        (q->body_len > HTTP_MAX_BODY || (q->body_len <= 0 && !strncmp(q->hdr, "PUT ", 4))))
+        return 1;
+    return 0;
+}
+
+/* Выделить тело под Content-Length, если на него хватает общего запаса. 1 --
+ * дальше принимать нечего (тело уже целиком или будет блокирующий путь). */
+static int rq_take_body(http_rq_t *q)
+{
+    size_t have = q->got - q->hlen;
+    if (rq_inflight && rq_inflight + (size_t)q->body_len > RQ_BODY_BUDGET) { q->mode = RQ_WAIT; return 0; }
+    if (body_fits(q->body_len)) q->bodybuf = big_alloc((size_t)q->body_len);
+    if (!q->bodybuf) { q->mode = RQ_READY; return 1; }      /* 503 или дочитывание, как раньше, в http_request */
+    rq_inflight += (size_t)q->body_len;
+    if (have > (size_t)q->body_len) have = (size_t)q->body_len;
+    memcpy(q->bodybuf, q->hdr + q->hlen, have);
+    q->body_got = have;
+    q->mode = RQ_BODY;
+    q->t0 = now_s();
+    return 0;
+}
+
+/* Принять, что есть в сокете, не ожидая. 0 -- ждём ещё (вернуться в poll),
+ * 1 -- запрос можно отдавать http_request, -1 -- закрыть (ответ, если он был
+ * нужен, уже отправлен). */
+int http_rq_feed(int fd, http_rq_t *q)
+{
     for (;;) {
         ssize_t k;
-        /* Заголовок целиком -- за 20 с: по байту раз в 4 с он читался бы
-         * два часа (HDR_MAX 2048), и сервер всё это время молчал. */
-        if ((uint32_t)(now_s() - h0) > 20) return -1;
-        k = recv(fd, hdr + got, HDR_MAX - got, 0);
-        if (k <= 0) return -1;
-        hangwd_progress();
-        got += (size_t)k;
-        hdr[got] = '\0';
-        if (strstr(hdr, "\r\n\r\n")) break;
-        if (got >= HDR_MAX) {
-            fail(fd, 0, 431, "Request Header Fields Too Large", "request header too large");
-            return -1;
+        if (q->mode == RQ_READY) return 1;
+        if (q->mode == RQ_WAIT) {
+            if (rq_take_body(q)) return 1;
+            if (q->mode == RQ_WAIT) return 0;
         }
+        if (q->mode == RQ_HDR) {
+            char *e;
+            size_t from = q->got >= 3 ? q->got - 3 : 0;
+            k = recv(fd, q->hdr + q->got, HDR_MAX - q->got, MSG_DONTWAIT);
+            if (k == 0) return -1;
+            if (k < 0) { if (errno == EINTR) continue; if (errno == EAGAIN || errno == EWOULDBLOCK) return 0; q->err = errno; return -1; }
+            hangwd_progress();
+            q->got += (size_t)k;
+            q->hdr[q->got] = '\0';
+            e = strstr(q->hdr + from, "\r\n\r\n");
+            if (!e) {
+                if (q->got >= HDR_MAX) {
+                    fail(fd, 0, 431, "Request Header Fields Too Large", "request header too large");
+                    return -1;
+                }
+                continue;
+            }
+            q->hlen = (size_t)(e - q->hdr) + 4;
+            if (rq_classify(q) || q->body_len <= 0 || q->body_len > HTTP_MAX_BODY) { q->mode = RQ_READY; return 1; }
+            q->mode = RQ_WAIT;          /* дальше rq_take_body */
+            continue;
+        }
+        /* RQ_BODY */
+        if (q->body_got >= (size_t)q->body_len) { q->mode = RQ_READY; return 1; }
+        k = recv(fd, q->bodybuf + q->body_got, (size_t)q->body_len - q->body_got, MSG_DONTWAIT);
+        if (k == 0) return -1;
+        if (k < 0) { if (errno == EINTR) continue; if (errno == EAGAIN || errno == EWOULDBLOCK) return 0; q->err = errno; return -1; }
+        hangwd_progress();
+        q->body_got += (size_t)k;
     }
-    }
+}
+
+/* Принятый запрос q (http_rq_feed вернул 1). Тело, если оно помещалось, уже в
+ * q->bodybuf; потоковое и слишком большое обработчик дочитывает сам. */
+int http_request(int fd, const http_cfg_t *cfg, http_rq_t *q)
+{
+    char *hdr = q->hdr;
+    char *body, *line, *path, *query, *qmark, *ver;
+    uint8_t body_hash[SHA256_SIZE], *bodybuf = 0;
+    size_t got = q->got, body_have = 0;
+    long body_len = q->body_len;
+    int keep = 1, buffered = q->bodybuf && q->body_got >= (size_t)q->body_len;
+
     resp_t0 = now_s();              /* срок ответа (wr_all) — и для 304 без say */
-    body = strstr(hdr, "\r\n\r\n") + 4;
-    body_have = got - (size_t)(body - hdr);
+    body = hdr + q->hlen;
+    body_have = buffered ? (size_t)body_len : got - q->hlen;
 
     {   char *p;
         for (p = hdr; p < body; p++) {
             /* Заголовки ищем без учёта регистра, как велит стандарт. */
-            if ((*p == 'C' || *p == 'c') && !strncasecmp(p, "Content-Length:", 15))
-                body_len = strtol(p + 15, 0, 10);
-            else if ((*p == 'C' || *p == 'c') && !strncasecmp(p, "Connection:", 11)) {
+            /* Content-Length разобран при приёме (rq_classify). */
+            if ((*p == 'C' || *p == 'c') && !strncasecmp(p, "Connection:", 11)) {
                 char *v = p + 11;
                 while (*v == ' ') v++;
                 if (!strncasecmp(v, "close", 5)) keep = 0;
@@ -2522,7 +2763,9 @@ int http_request(int fd, const http_cfg_t *cfg)
      * WebDAV её не умеют. Пускает только в /dav, ни в один вызов платы. */
     if (!strncmp(path, "/dav", 4) && (path[4] == '\0' || path[4] == '/')) {
         sdput_close();                  /* размеры и файлы — настоящие (sd_put.c) */
-        return dav_request(fd, keep, line, path + 4, hdr, body, body, body_have, body_len);
+        /* тело, что поместилось, лежит в q->bodybuf; хозяин -- q, освободит serve.c */
+        return dav_request(fd, keep, line, path + 4, hdr, body, buffered ? (const char *)q->bodybuf : body,
+                           body_have, body_len);
     }
 
     /* Вызов выдаётся БЕЗ подписи — с него всё и начинается. Состояния он не
@@ -2566,13 +2809,18 @@ int http_request(int fd, const http_cfg_t *cfg)
             fail(fd, keep, 413, "Payload Too Large", "body over the limit");
             return keep ? 0 : -1;
         }
-        bodybuf = body_fits(body_len) ? big_alloc((size_t)body_len) : 0;
+        if (buffered) {                 /* принято целиком при приёме: хозяин теперь мы */
+            bodybuf = q->bodybuf;
+            q->bodybuf = 0;
+            rq_inflight -= (size_t)body_len;
+        } else
+            bodybuf = body_fits(body_len) ? big_alloc((size_t)body_len) : 0;
         if (!bodybuf) {
             if (drain(fd, body_len, (const uint8_t *)body, body_have) < 0) keep = 0;
             fail(fd, keep, 503, "Service Unavailable", "out of memory");
             return keep ? 0 : -1;
         }
-        {
+        if (!buffered) {
             size_t take = body_have < (size_t)body_len ? body_have : (size_t)body_len;
             memcpy(bodybuf, body, take);
             if (take < (size_t)body_len &&

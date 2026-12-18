@@ -35,6 +35,8 @@
 #include "nvs.h"
 #include "esp_vfs_fat.h"
 #include "diskio_sdmmc.h"
+#include "diskio_impl.h"
+#include "esp_memory_utils.h"
 #include "ff.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -69,6 +71,7 @@ static const char *TAG = "combo-sd";
 #define SD_CD  41
 
 static sdmmc_card_t *card;
+static volatile unsigned db_retry, db_nomem;      /* диск-слой карты (db_xfer ниже) */
 static volatile unsigned wd_probe_fail, wd_reinit_ok, wd_reinit_fail;
 static volatile int wd_down;                    /* карта не ответила на два опроса подряд */
 static volatile uint32_t wd_probe_ms, wd_ok_ms;   /* когда начат последний опрос; когда последний раз ответила */
@@ -82,9 +85,39 @@ static char sd_label[12];               /* метка FAT — до 11 знако
 static SemaphoreHandle_t buf_lock;
 /* Ожидание замка с пределом (hangwd.h): виснуть на нём вечно значило бы молчащий
  * сервер до выключения питания (17.12.2026). */
+static int lock_depth;                  /* сколько раз замок взят держателем; меняет только держатель */
 static void lock(void)   { if (!buf_lock) { buf_lock = xSemaphoreCreateRecursiveMutex(); hangwd_lock_register("buf", buf_lock); }
-                           HANGWD_TAKE_R(buf_lock, "buf"); }
-static void unlock(void) { xSemaphoreGiveRecursive(buf_lock); }
+                           HANGWD_TAKE_R(buf_lock, "buf"); lock_depth++; }
+static void unlock(void) { lock_depth--; xSemaphoreGiveRecursive(buf_lock); }
+
+/* Между кусками заливки и выгрузки квазидиска (kvaz_img.c) замок отпускается целиком, сколько бы раз он ни был взят
+ * вызывающими, и берётся обратно: образ на встающей карте пишется десятки секунд, и ждущие замок блиттер, опрос и
+ * HTTP упёрлись бы в 45-секундный предел сторожа (hangwd.h) и перезагрузили плату посреди записи. Пока замка нет,
+ * чужой обмен вправе сдвинуть указатель статики и буферы, поэтому kvaz_img.c ставит их заново в начале каждого куска.
+ * Взаимное исключение самих долгих операций над квазидисками (kd_begin) от этого не страдает. */
+static void kd_yield(void)
+{
+    int d = lock_depth, i;
+    if (d <= 0 || !buf_lock || xSemaphoreGetMutexHolder(buf_lock) != xTaskGetCurrentTaskHandle()) return;   /* чужой замок не трогаем */
+    for (i = 0; i < d; i++) unlock();
+    vTaskDelay(1);                      /* дать ждущим взять замок: освободивший не должен тут же взять его снова */
+    for (i = 0; i < d; i++) lock();
+}
+
+/* Долгая операция над квазидисками (заливка, выгрузка, настройка с «Вектора»). Замок buf во время неё отпускается
+ * (kd_yield), поэтому «кто занят» хранится отдельно: вторая такая операция из другой задачи отказывает, а не
+ * вклинивается между кусками. Свои вложенные вызовы (настройка зовёт сброс) проходят. Звать под замком buf. */
+static int kd_busy_cnt;
+static TaskHandle_t kd_owner;
+static int kd_begin(void)
+{
+    TaskHandle_t me = xTaskGetCurrentTaskHandle();
+    if (kd_busy_cnt && kd_owner != me) return 0;
+    kd_owner = me;
+    kd_busy_cnt++;
+    return 1;
+}
+static void kd_end(void) { if (--kd_busy_cnt == 0) kd_owner = 0; }
 
 /* Тот же замок, но с сроком: для вызовов из задачи HTTP-сервера (17.12.2026).
  * Сервер однопоточный (serve.c), и ожидание без срока здесь — это мёртвый HTTP
@@ -95,7 +128,7 @@ static void unlock(void) { xSemaphoreGiveRecursive(buf_lock); }
 static int lock_to(unsigned ms)
 {
     if (!buf_lock) buf_lock = xSemaphoreCreateRecursiveMutex();
-    if (xSemaphoreTakeRecursive(buf_lock, pdMS_TO_TICKS(ms)) == pdTRUE) return 1;
+    if (xSemaphoreTakeRecursive(buf_lock, pdMS_TO_TICKS(ms)) == pdTRUE) { lock_depth++; return 1; }
     ESP_LOGW(TAG, "buffer lock not taken in %u ms (holder %s)", ms,
              xSemaphoreGetMutexHolder(buf_lock) ? pcTaskGetName(xSemaphoreGetMutexHolder(buf_lock)) : "-");
     return 0;
@@ -266,15 +299,97 @@ void sd_diag(char *out, size_t max)
     TaskHandle_t h1 = buf_lock ? xSemaphoreGetMutexHolder(buf_lock) : 0;
     TaskHandle_t h2 = mus_mx ? xSemaphoreGetMutexHolder(mus_mx) : 0;
     uint32_t now = link_ms();
-    snprintf(out, max, "bufl=%s musl=%s sdwd=%s%us down=%d",
+    snprintf(out, max, "bufl=%s musl=%s sdwd=%s%us down=%d sdretry=%u sdnomem=%u",
              h1 ? pcTaskGetName(h1) : "-", h2 ? pcTaskGetName(h2) : "-",
              wd_probing ? "stuck " : "ok ", (unsigned)((wd_probing ? now - wd_probe_ms : now - wd_ok_ms) / 1000),
-             wd_down);
+             wd_down, db_retry, db_nomem);
 }
 
 void sd_wd_stats(unsigned *probe_fail, unsigned *reinit_ok, unsigned *reinit_fail)
 {
     *probe_fail = wd_probe_fail; *reinit_ok = wd_reinit_ok; *reinit_fail = wd_reinit_fail;
+}
+
+/* ДИСКОВЫЙ СЛОЙ КАРТЫ С СОБСТВЕННЫМ DMA-БУФЕРОМ. 18.12.2026 sdstress.py: под нагрузкой sdmmc_read_blocks и
+ * sdmmc_write_blocks падали с 0x101 (ESP_ERR_NO_MEM), и FatFs отдавал клиентам 404, «cannot open» и «write
+ * failed»; две такие записи пришлись и на ночной прогон. Причина: FatFs на rev5 держит окно и буферы в PSRAM,
+ * драйвер SDMMC не берёт DMA из PSRAM и на КАЖДЫЙ вызов заказывает у внутренней кучи временный буфер сектора
+ * (heap_caps_malloc(512, MALLOC_CAP_DMA), esp-idf sdmmc_cmd.c). Внутренней кучи при нагрузке остаётся 0,5-9 КБ,
+ * заказ не удаётся. Здесь буфер заказан один раз при монтировании, передача идёт кусками по 8 секторов
+ * (CMD18/CMD25 вместо одиночных), а прочие ошибки драйвера отдаются как раньше. Если же 0x101 всё-таки пришёл
+ * (DMA-буфер нашего вызова), повторяем: куча освобождается за миллисекунды. */
+#define DB_SECT 8
+static uint8_t *db_buf;
+static SemaphoreHandle_t db_mx;
+
+static inline int db_direct(const void *p) { return esp_ptr_dma_capable(p) && ((uintptr_t)p & 3) == 0; }
+
+static esp_err_t db_xfer(int wr, uint8_t *buf, DWORD sec, UINT n)
+{
+    esp_err_t e = ESP_OK;
+    for (int t = 0; t < 50; t++) {
+        e = wr ? sdmmc_write_sectors(card, buf, sec, n) : sdmmc_read_sectors(card, buf, sec, n);
+        if (e != ESP_ERR_NO_MEM) break;
+        db_retry++;
+        vTaskDelay(pdMS_TO_TICKS(5));
+    }
+    if (e == ESP_ERR_NO_MEM) db_nomem++;
+    return e;
+}
+
+static DRESULT db_io(int wr, BYTE *buf, DWORD sec, UINT n)
+{
+    size_t ss = card->csd.sector_size;
+    esp_err_t e = ESP_OK;
+    if (db_direct(buf) || !db_buf) {
+        e = db_xfer(wr, buf, sec, n);
+    } else {
+        xSemaphoreTake(db_mx, portMAX_DELAY);
+        while (n && e == ESP_OK) {
+            UINT k = n > DB_SECT ? DB_SECT : n;
+            if (wr) memcpy(db_buf, buf, (size_t)k * ss);
+            e = db_xfer(wr, db_buf, sec, k);
+            if (!wr && e == ESP_OK) memcpy(buf, db_buf, (size_t)k * ss);
+            buf += (size_t)k * ss; sec += k; n -= k;
+        }
+        xSemaphoreGive(db_mx);
+    }
+    if (e != ESP_OK) {
+        ESP_LOGE(TAG, "sdmmc_%s_blocks failed (0x%x)", wr ? "write" : "read", (unsigned)e);
+        return RES_ERROR;
+    }
+    return RES_OK;
+}
+
+static DSTATUS db_init(BYTE pdrv) { (void)pdrv; return 0; }
+static DSTATUS db_status(BYTE pdrv) { (void)pdrv; return 0; }
+static DRESULT db_read(BYTE pdrv, BYTE *b, DWORD s, UINT n) { (void)pdrv; return db_io(0, b, s, n); }
+static DRESULT db_write(BYTE pdrv, const BYTE *b, DWORD s, UINT n) { (void)pdrv; return db_io(1, (BYTE *)b, s, n); }
+static DRESULT db_ioctl(BYTE pdrv, BYTE cmd, void *buff)
+{
+    (void)pdrv;
+    switch (cmd) {
+    case CTRL_SYNC: return RES_OK;
+    case GET_SECTOR_COUNT: *(DWORD *)buff = (DWORD)card->csd.capacity; return RES_OK;
+    case GET_SECTOR_SIZE:  *(WORD *)buff = (WORD)card->csd.sector_size; return RES_OK;
+    case GET_BLOCK_SIZE:   return RES_ERROR;
+    case CTRL_TRIM: {
+        DWORD *r = buff;
+        return sdmmc_erase_sectors(card, r[0], r[1] - r[0] + 1, SDMMC_ERASE_ARG) == ESP_OK ? RES_OK : RES_ERROR;
+    }
+    }
+    return RES_ERROR;
+}
+
+static void db_install(void)
+{
+    static const ff_diskio_impl_t impl = { .init = db_init, .status = db_status, .read = db_read,
+                                           .write = db_write, .ioctl = db_ioctl };
+    if (!db_buf) db_buf = heap_caps_malloc((size_t)DB_SECT * 512, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (!db_mx) db_mx = xSemaphoreCreateMutex();
+    if (!db_buf || !db_mx) { ESP_LOGW(TAG, "SD: no DMA buffer, stock driver stays"); return; }
+    ff_diskio_register(ff_diskio_get_pdrv_card(card), &impl);
+    ESP_LOGI(TAG, "SD: own DMA buffer %d bytes, retry on 0x101", DB_SECT * 512);
 }
 
 int sd_mount(void)
@@ -312,6 +427,7 @@ int sd_mount(void)
         card = 0;
         return -1;
     }
+    db_install();
     sd_label[0] = 0;
 #if CONFIG_FATFS_USE_LABEL
     {
@@ -391,16 +507,19 @@ void kvaz_poll_dirty(void)
 }
 
 /* Залить квазидиски по маске (разряд 0 — 10h, 1 — 11h). */
-static void kvaz_fill_mask(int disks)
+static int kvaz_fill_mask(int disks)
 {
-    if (!card) return;
+    if (!card) return -1;
     lock();
+    if (!kd_begin()) { unlock(); ESP_LOGW(TAG, "quasi-disk fill skipped: another quasi-disk operation is running"); return -1; }
     if (disks & 1) fill_one(0);
     if (disks & 2) fill_one(1);
     kd_poll_map();                      /* залитое — не изменения «Вектора» */
     if (disks & 1) kd_pend &= 0xFF00;   /* чужой диск, не залитый сейчас, свои несохранённые блоки сохраняет */
     if (disks & 2) kd_pend &= 0x00FF;
+    kd_end();
     unlock();
+    return 0;
 }
 
 void kvaz_fill_all(void) { kvaz_fill_mask(3); }
@@ -411,27 +530,35 @@ static int kvaz_flush_mask(int disks)
     int n, bad = 0;
 
     if (!card || !lock_to(LOCK_SRV_MS)) return -1;   /* изменения остаются в kd_pend: следующая попытка их возьмёт */
-    if (setup_saved) { unlock(); return -1; }       /* в квазидиске образ настройки или файл с /sd/rom: в образы карты его не писать */
+    if (setup_saved) { unlock(); return -1; }       /* в квазидиске образ настройки или файл с /sd/rom: в образ его нельзя */
+    if (!kd_begin()) { unlock(); return -1; }       /* идёт заливка или выгрузка: недозалитый диск в образ не пишем */
     kd_poll_map();
     for (n = 0; n < 2; n++) {
         char path[sizeof MOUNT + REV5_NAME_MAX + 1];
         uint8_t mask = (uint8_t)(kd_pend >> (8 * n));
+        uint16_t bits = (uint16_t)((uint16_t)mask << (8 * n));
         FILE *f;
         uint32_t t0 = link_ms();
 
         if (!(disks & (1 << n)) || !mask || kd_path(n, path, sizeof path) < 0) continue;
         f = fopen(path, "r+b");
-        if (!f && errno == ENOENT) f = fopen(path, "w+b");   /* образа ещё нет — заводим; при другой ошибке (ENFILE, EIO) w+ обнулил бы живой образ */
-        if (!f || kvaz_save(f, n, mask) < 0) {
+        if (!f && errno == ENOENT) f = fopen(path, "w+b");   /* образа ещё нет — заводим; при другой ошибке (ENFILE, карта) не трогаем */
+        if (!f) { ESP_LOGE(TAG, "%s: quasi-disk %d not saved", path, n + 1); bad = 1; continue; }
+        /* Биты сбрасываются ДО выгрузки: kvaz_dump отпускает замок между кусками, блиттер за это время опрашивает
+         * карту и добавляет в kd_pend записи «Вектора» в уже выгруженные блоки. Сбрось мы биты после, эти записи
+         * потерялись бы. Не вышло записать, возвращаем биты. */
+        kd_pend &= (uint16_t)~bits;
+        if (kvaz_save(f, n, mask) < 0) {
+            kd_pend |= bits;
             ESP_LOGE(TAG, "%s: quasi-disk %d not saved", path, n + 1);
             bad = 1;
         } else {
-            kd_pend &= (uint16_t)~((uint16_t)mask << (8 * n));
             ESP_LOGI(TAG, "%s: quasi-disk %d blocks %02x saved in %u ms", path, n + 1, mask,
                      (unsigned)(link_ms() - t0));
         }
-        if (f) fclose(f);
+        fclose(f);
     }
+    kd_end();
     unlock();
     return bad ? -1 : 0;
 }
@@ -481,7 +608,8 @@ static int enter_prog(int prog, const uint8_t *com, size_t com_len)
     int ok;
 
     lock();
-    if (setup_saved && setup_prog == prog) { unlock(); return 0; }   /* уже идёт: сохранённое не затирать образом */
+    if (!kd_begin()) { unlock(); return -1; }      /* идёт заливка или выгрузка: настройка подождёт, нажать ещё раз */
+    if (setup_saved && setup_prog == prog) { kd_end(); unlock(); return 0; }   /* уже идёт: сохранённое не затирать образом */
     if (setup_saved) setup_restore();               /* стоит другая программа: вернуть квазидиск, поставить эту */
     if (cfg.kd_save) kvaz_flush_mask(cfg.kd_save);  /* изменения — на карту, пока они есть */
     setup_saved = heap_caps_malloc(SETUP_KD_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -494,6 +622,7 @@ static int enter_prog(int prog, const uint8_t *com, size_t com_len)
         heap_caps_free(setup_saved);
         setup_saved = 0;
         heap_caps_free(img);
+        kd_end();
         unlock();
         return -1;
     }
@@ -515,6 +644,7 @@ static int enter_prog(int prog, const uint8_t *com, size_t com_len)
     }
     heap_caps_free(img);
     ok = setup_saved != 0;
+    kd_end();
     unlock();
     return ok ? 0 : -1;
 }
@@ -1236,6 +1366,7 @@ int hdd_esp_start(void)
     board_sram_fn = sram_read;
     board_sram_wr_fn = sram_write;
     board_ps_fn = ps_blocks;
+    kvaz_yield = kd_yield;                      /* и замок буферов между кусками образа не держится */
     kvaz_progress = srvwd_beat;                 /* образ квазидиска на медленной карте: сервер не завис */
     board_ps_lock = ps_lock;
     /* шрифт текстового режима: при старте; после перезаливки ПЛИС — board_reapply */
@@ -2042,7 +2173,7 @@ int rev5_api(const char *method, const char *path, const char *query, char *out,
         return 200;
     }
     if (!strcmp(path, "/api/rev5/kd/fill")) {       /* квазидиски из образов kd1/kd2 сейчас, как по ВВОД+БЛК: машина стартует заново */
-        int mask = qnum(query, "mask", cfg.kd_vvod ? cfg.kd_vvod : 3), held = 0, i, loader;
+        int mask = qnum(query, "mask", cfg.kd_vvod ? cfg.kd_vvod : 3), held = 0, i, loader, fill_rc;
         if (!card) { snprintf(out, (size_t)outlen, "no SD card"); return 503; }
         if (!lock_to(LOCK_SRV_MS)) { snprintf(out, (size_t)outlen, "busy: buffers are held by another task, try again"); return 503; }
         setup_abort();
@@ -2053,9 +2184,10 @@ int rev5_api(const char *method, const char *path, const char *query, char *out,
             if (!held) vTaskDelay(1);
         }
         if (!held) { unlock(); snprintf(out, (size_t)outlen, "could not hold the machine in reset"); return 503; }
-        kvaz_fill_mask(mask & 3);
+        fill_rc = kvaz_fill_mask(mask & 3);
         loader = board_release_vvod() == 1;
         unlock();
+        if (fill_rc < 0) { snprintf(out, (size_t)outlen, "busy: another quasi-disk operation is running, try again"); return 503; }
         ESP_LOGI(TAG, "kd/fill mask %d: %s", mask & 3, loader ? "substitute loader" : "ROM");
         rev5_json(out, outlen);
         return 200;
@@ -2072,12 +2204,14 @@ int rev5_api(const char *method, const char *path, const char *query, char *out,
         snprintf(p, sizeof p, MOUNT "/%s", name);
         if (!lock_to(LOCK_SRV_MS)) { snprintf(out, (size_t)outlen, "busy: buffers are held by another task, try again"); return 503; }
         /* через временный файл: образ с этим именем уже мог быть, и неудачная выгрузка не должна его уносить */
+        if (!kd_begin()) { unlock(); snprintf(out, (size_t)outlen, "busy: another quasi-disk operation is running, try again"); return 503; }
         f = fopen(MOUNT "/kd-save.tmp", "wb");
-        if (!f) { unlock(); snprintf(out, (size_t)outlen, "cannot create %s", name); return 503; }
+        if (!f) { kd_end(); unlock(); snprintf(out, (size_t)outlen, "cannot create %s", name); return 503; }
         rc = kvaz_dump(f, n == 2 ? KVAZ2_BASE : KVAZ1_BASE, KVAZ_BYTES);
         if (fclose(f) != 0) rc = -1;
         if (rc == 0) { remove(p); if (rename(MOUNT "/kd-save.tmp", p) != 0) rc = -2; }
         else remove(MOUNT "/kd-save.tmp");
+        kd_end();
         unlock();
         if (rc == -2) { snprintf(out, (size_t)outlen, "cannot put the image in place of %s (kept as kd-save.tmp)", name); return 503; }
         if (rc != 0) { snprintf(out, (size_t)outlen, "FPGA did not give the quasi-disk"); return 503; }

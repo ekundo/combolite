@@ -140,7 +140,7 @@ static void tick_task(void *arg)
     for (;;) {
         vTaskDelayUntil(&last, pdMS_TO_TICKS(2));
         hangwd_beat(HW_TICK);
-        if (!board_present() || !board_rev5()) continue;
+        if (!board_present() || !board_rev5() || fpga_jtag_busy()) continue;
         tick(++n % 500 == 0);
     }
 }

@@ -83,6 +83,7 @@ void hangwd_busy(uint32_t max_s);
 void hangwd_idle(void);
 void hangwd_in_request(int on);
 void hangwd_request(const char *method, const char *path);
+void hangwd_note(const char *what, int a, int b);   /* строка в журнал: сброс соединения, вытеснение (диагностика сервера) */
 void hangwd_lock_register(const char *name, void *mutex);
 void hangwd_lock_stuck(const char *name);   /* зовут по истечении предела; без busy — перезапуск */
 int  hangwd_info(char *out, size_t max);    /* "recoveries":N,"hang_info":"...", */
@@ -107,6 +108,7 @@ static inline void hangwd_busy(uint32_t max_s) { (void)max_s; }
 static inline void hangwd_idle(void) { }
 static inline void hangwd_in_request(int on) { (void)on; }
 static inline void hangwd_request(const char *method, const char *path) { (void)method; (void)path; }
+static inline void hangwd_note(const char *what, int a, int b) { (void)what; (void)a; (void)b; }
 #endif
 
 #endif

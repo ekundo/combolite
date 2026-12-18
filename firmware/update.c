@@ -261,7 +261,10 @@ static int update_check_in(void)
     state.checked = 1;
     snprintf(state.version, sizeof state.version, "%s", m.version);
     state.app  = manifest_differs(&m, me ? me->version : "");
-    state.fpga = m.fpga.have && fpga_can_flash() && fpga_differs(&m.fpga);
+    {
+        const man_part_t *fp = manifest_fpga(&m, fpga_chip_id());
+        state.fpga = fp->have && fpga_can_flash() && fpga_differs(fp);
+    }
     state.available = state.app || state.fpga;
     ESP_LOGI(TAG, "manifest says %s, we run %s%s%s", m.version,
              me ? me->version : "?", state.app ? " — firmware update available" : "",
@@ -525,10 +528,12 @@ static int update_apply_in(void)
     manifest_t m;
     const esp_app_desc_t *me = esp_app_get_description();
     int app, fp;
+    const man_part_t *fpp;
 
     state.reboot = 0;
     if (read_manifest(&m) < 0) return -1;
-    fp  = m.fpga.have && fpga_can_flash() && fpga_differs(&m.fpga);
+    fpp = manifest_fpga(&m, fpga_chip_id());      /* HE или HC: образ по IDCODE кристалла на плате */
+    fp  = fpp->have && fpga_can_flash() && fpga_differs(fpp);
     /* Прошивку ESP ставим, если она другая — или если ставить больше нечего:
        так было и до ПЛИС, «переставить ту же» иногда и нужно. */
     app = manifest_differs(&m, me ? me->version : "") || !fp;
@@ -537,7 +542,7 @@ static int update_apply_in(void)
        тронуто: оборвись скачивание — не останется ни новой прошивки ESP при
        старой ПЛИС, ни стёртого флеша ПЛИС. А прошивается ПЛИС последней: это
        самое долгое, и это перезагружает «Вектор». */
-    if (fp && stream(&m.fpga, sink_fpga) < 0) {
+    if (fp && stream(fpp, sink_fpga) < 0) {
         /* Хеш не тот — выбросить: иначе /api/fpga/flash прошил бы его. */
         fpga_drop();
         say_error("FPGA image did not download");

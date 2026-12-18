@@ -146,10 +146,27 @@ typedef struct {
 
 int  http_listen(uint16_t port);            /* слушающий сокет или -1 */
 
-/* ОДИН запрос: 0 — соединение можно оставить (keep-alive), иначе закрыть.
- * По одному, чтобы общий цикл опроса обслуживал несколько соединений сразу и
- * долгий сеанс NBD не запирал морду. */
-int  http_request(int fd, const http_cfg_t *cfg);
+/* Приём запроса без ожидания сети (http.c, «неблокирующий приём запроса»).
+ * serve.c заводит http_rq_t на соединение, когда в нём появились данные, и на
+ * каждом POLLIN зовёт http_rq_feed: 0 -- ждать дальше, 1 -- запрос принят
+ * (заголовок и тело, что помещается в HTTP_MAX_BODY), -1 -- закрыть. Срок
+ * (http_rq_expired) и ожидание памяти под тело (http_rq_waiting) проверяет цикл.
+ * После ответа запрос освобождается (http_rq_free). Память под него из PSRAM. */
+typedef struct http_rq http_rq_t;
+http_rq_t *http_rq_new(uint32_t now);               /* 0 -- памяти нет */
+void http_rq_free(http_rq_t *q);
+int  http_rq_feed(int fd, http_rq_t *q);
+int  http_rq_expired(const http_rq_t *q);
+int  http_rq_age(const http_rq_t *q);               /* с, для журнала */
+int  http_rq_diag(const http_rq_t *q, int *b);      /* журнал: режим<<24|байт; errno<<16|возраст */
+int  http_rq_empty(const http_rq_t *q);             /* ни байта запроса: клиент закрыл соединение между запросами */
+int  http_rq_mode(const http_rq_t *q);              /* 0 заголовок, 1 тело, 2 ждёт памяти, 3 готов */
+int  http_rq_waiting(const http_rq_t *q);
+
+/* ОДИН принятый запрос: 0 — соединение можно оставить (keep-alive), иначе
+ * закрыть. По одному, чтобы общий цикл опроса обслуживал несколько соединений
+ * сразу и долгий сеанс NBD не запирал морду. */
+int  http_request(int fd, const http_cfg_t *cfg, http_rq_t *q);
 
 /* Фоновый шаг из цикла сервера (serve.c), раз в виток: закрыть файл заливки
  * на карту, замолчавшей дольше SDPUT_IDLE_S (sd_put.h). now — now_s(). */

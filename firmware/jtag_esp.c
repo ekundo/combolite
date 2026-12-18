@@ -15,6 +15,7 @@
 
 #include "driver/gpio.h"
 #include "esp_rom_sys.h"
+#include "esp_timer.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -75,8 +76,21 @@ static int esp_pulse(void *ctx, int tms, int tdi)
     return tdo;
 }
 
+/* ПЛИС перешивается или JTAG у нас в руках: блиттер и такт (blit_esp.c, board_tick_esp.c) в это время ничего не
+ * читают и не пишут. Кристалл в режиме конфигурации отвечает мусором, и блиттер принимал бы его за кольцо команд
+ * (ошибка кольца, слой выключается), а такт слал бы мыши и громкости в пустоту. После отпускания ещё секунда:
+ * кристалл перезагружается и поднимает шину не мгновенно. */
+static volatile int jt_held;
+static volatile int64_t jt_quiet_until;
+
+int fpga_jtag_busy(void)
+{
+    return jt_held || esp_timer_get_time() < jt_quiet_until;
+}
+
 static void claim_ex(int tdo_pullup)
 {
+    jt_held = 1;
     gpio_config_t out = {
         .pin_bit_mask = (1ULL << PIN_TCK) | (1ULL << PIN_TMS) | (1ULL << PIN_TDI),
         .mode = GPIO_MODE_OUTPUT,
@@ -116,6 +130,8 @@ static void claim(void) { claim_ex(1); }
 
 static void release(void)
 {
+    jt_quiet_until = esp_timer_get_time() + 1000000;
+    jt_held = 0;
     /* Всё обратно во входы без подтяжек — ровно то состояние, в котором ноги
        находятся после сброса ESP и в котором они никому не мешают. */
     gpio_config_t in = {

@@ -33,6 +33,7 @@
 #include "freertos/task.h"
 #include "esp_timer.h"
 #include "esp_spiffs.h"
+#include "esp_memory_utils.h"
 #include "espsec.h"
 
 #include "esp_random.h"
@@ -246,6 +247,26 @@ static int sys_info(char *out, size_t max)
     sd_wd_stats(&pf, &ro, &rf);
     if (n > 0 && (size_t)n < max)
         n += snprintf(out + n, max - (size_t)n, "\"sd_wd\":[%u,%u,%u],", pf, ro, rf);
+    if (n > 0 && (size_t)n < max) {
+        char dg[120];
+        sd_diag(dg, sizeof dg);
+        n += snprintf(out + n, max - (size_t)n, "\"sd_diag\":\"%s\",", dg);
+    }
+    /* Куда уходит внутренняя память: стеки задач. «имя:запас:I|E» - наименьший запас стека, байт, и где
+     * стек лежит (I - внутренняя, E - PSRAM). Нужно, чтобы решать, какие стеки выносить в PSRAM. */
+    if (n > 0 && (size_t)n < max) {
+        UBaseType_t cnt = uxTaskGetNumberOfTasks(), got, i;
+        TaskStatus_t *ts = heap_caps_malloc(cnt * sizeof *ts, MALLOC_CAP_SPIRAM);
+        if (ts) {
+            got = uxTaskGetSystemState(ts, cnt, 0);
+            n += snprintf(out + n, max - (size_t)n, "\"tasks\":\"");
+            for (i = 0; i < got && (size_t)n < max; i++)
+                n += snprintf(out + n, max - (size_t)n, "%s:%u:%c ", ts[i].pcTaskName,
+                              (unsigned)ts[i].usStackHighWaterMark, esp_ptr_internal(ts[i].pxStackBase) ? 'I' : 'E');
+            if ((size_t)n < max) n += snprintf(out + n, max - (size_t)n, "\",");
+            free(ts);
+        }
+    }
     /* recoveries -- сколько раз плата сама вышла из зависания (сторож зависаний или
      * сторож задач), hang_info -- сводка последнего: hangwd.h */
     if (n > 0 && (size_t)n < max)

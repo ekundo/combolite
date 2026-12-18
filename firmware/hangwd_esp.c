@@ -80,6 +80,13 @@ void hangwd_in_request(int on)
 {
     in_req = (uint8_t)on;
     if (on) { req_ms = now_ms(); req[0] = 0; }
+    else if (now_ms() - req_ms > 1000)      /* 18.12.2026: под нагрузкой ответы шли минутами; кто держит однопоточный сервер */
+        ESP_LOGW(TAG, "slow request %u ms [%s]", (unsigned)(now_ms() - req_ms), req);
+}
+
+void hangwd_note(const char *what, int a, int b)
+{
+    ESP_LOGW(TAG, "net: %s %d %d [%s]", what, a, b, req);
 }
 
 void hangwd_request(const char *method, const char *path)

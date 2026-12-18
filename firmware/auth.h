@@ -55,7 +55,11 @@
  * его наращивание ничего не выделяет. */
 #define AUTH_NONCE_BYTES 24
 #define AUTH_NONCE_HEX   (AUTH_NONCE_BYTES * 2)
-#define AUTH_SESSIONS    4
+/* 16 вместо 4 (18.12.2026): каждый клиент со своим вызовом занимает запись, а вытеснение
+ * необратимо (floor_ctr). При десяти соединениях sdstress.py четыре записи вытесняли
+ * друг друга, и заливающий клиент после нового вызова получал 401 «no live session»
+ * ещё раз. Запись 48 байт, таблица 768. */
+#define AUTH_SESSIONS    16
 #define AUTH_TTL_S       (12u * 60 * 60)    /* сколько живёт вызов */
 #define AUTH_FAIL_LIMIT  16                 /* неудач подряд до задержки */
 #define AUTH_FAIL_HOLD_S 2

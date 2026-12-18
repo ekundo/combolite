@@ -113,6 +113,9 @@ int manifest_parse(const char *text, size_t len, manifest_t *out)
         else if (n > 5 && !memcmp(s, "fpga=", 5)) {
             if (part(s + 5, n - 5, &out->fpga) < 0) return -1;
         }
+        else if (n > 8 && !memcmp(s, "fpga-hc=", 8)) {
+            if (part(s + 8, n - 8, &out->fpga_hc) < 0) return -1;
+        }
         else if (n > 4 && !memcmp(s, "sig=", 4)) {
             int k;
             /* СТРОКА ПОДПИСИ ОБЯЗАНА БЫТЬ ЗАВЕРШЕНА переводом.
@@ -141,6 +144,11 @@ int manifest_parse(const char *text, size_t len, manifest_t *out)
     if (!out->app.have)   return fail("no firmware image");
     if (!out->sig_len)    return fail("not signed");
     return 0;
+}
+
+const man_part_t *manifest_fpga(const manifest_t *m, uint32_t idcode)
+{
+    return idcode == IDCODE_7000HC ? &m->fpga_hc : &m->fpga;
 }
 
 int manifest_differs(const manifest_t *m, const char *running)

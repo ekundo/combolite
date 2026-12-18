@@ -24,6 +24,7 @@
  * плюс клиент NBD. Больше на ESP32 незачем — упираемся всё равно в одну шину. */
 #define MAX_CONNS   8
 #define HTTP_IDLE_S 10          /* столько держим открытым простаивающий HTTP */
+#define EVICT_IDLE_S 2          /* вытеснять можно только простоявшее не меньше этого */
 #define NBD_CONNS    2
 
 volatile sig_atomic_t srv_stopped;
@@ -33,6 +34,7 @@ struct conn {
     int    fd;
     int    is_nbd;
     int    stream;              /* поток кадров экрана (http.c): плата шлёт сама, запросов от клиента нет */
+    http_rq_t *rq;              /* запрос, который принимается (http.c); 0 между запросами */
     time_t last;                /* когда в нём последний раз что-то было */
 };
 
@@ -60,12 +62,28 @@ static void close_now(int fd)
     close(fd);
 }
 
-/* Самое давнее соединение браузера — или -1, если все NBD. */
-static int oldest_http(const struct conn *c, int n)
+/* Самое давнее простаивающее соединение браузера — или -1, если жертвы нет.
+ * Соединение с начатым запросом (rq: принято хоть байт заголовка или тела) не
+ * трогаем: его вытеснение оборвало бы заливку посреди куска. Срок приёма
+ * (http_rq_expired) ограничивает такое соединение само. Нет жертвы -- новое
+ * соединение остаётся в очереди ожидания ядра (не принимается), пока место
+ * не освободится или кто-то не простоит EVICT_IDLE_S. Соединение, простоявшее
+ * секунду, только что получило ответ, и следующий запрос клиента уже в пути:
+ * вытеснение рвало его, а повтор клиента на новом соединении вытеснялся так же
+ * (при десяти клиентах на восемь мест sdstress видел «обрыв»). */
+static int oldest_http(const struct conn *c, int n, time_t now, int min_idle)
 {
     int k, old = -1;
     for (k = 0; k < n; k++)
-        if (!c[k].is_nbd && (old < 0 || c[k].last < c[old].last)) old = k;
+        if (!c[k].is_nbd && !c[k].rq && now - c[k].last >= min_idle &&
+            (old < 0 || c[k].last < c[old].last)) {
+            /* Результат poll устарел, пока сервер занимался долгим запросом
+             * (sd/bench держит его секунды): клиент мог прислать следующий.
+             * Байты в сокете — соединение живое. */
+            char ch;
+            if (recv(c[k].fd, &ch, 1, MSG_PEEK | MSG_DONTWAIT) > 0) continue;
+            old = k;
+        }
     return old;
 }
 
@@ -94,12 +112,20 @@ int srv_run(http_cfg_t *hc, net_cfg_t *nc, int once)
     srvwd_bind();               /* отметки сторожа считаются только отсюда */
 
     while (!srv_stopped) {
-        int nfds = 0, r;
+        int nfds = 0, r, full;
         time_t t;
 
         srvwd_beat();           /* сторож сервера: виток жив (srvwd.h) */
-        for (i = 0; i < nl; i++)      { p[nfds].fd = lfd[i];  p[nfds].events = POLLIN; nfds++; }
-        for (i = 0; i < nc_used; i++) { p[nfds].fd = c[i].fd; p[nfds].events = POLLIN; nfds++; }
+        /* Мест нет и вытеснить некого: приём стоит, клиенты ждут в очереди ядра. */
+        full = nc_used >= MAX_CONNS && oldest_http(c, nc_used, now_s(), EVICT_IDLE_S) < 0;
+        for (i = 0; i < nl; i++)      { p[nfds].fd = lfd[i];  p[nfds].events = full ? 0 : POLLIN; nfds++; }
+        for (i = 0; i < nc_used; i++) {
+            p[nfds].fd = c[i].fd;
+            /* ждущему памяти под тело не слушаем: данные в сокете остаются, а
+             * цикл крутился бы впустую. Он проверяется каждый виток ниже. */
+            p[nfds].events = http_rq_waiting(c[i].rq) ? 0 : POLLIN;
+            nfds++;
+        }
 
         /* Пока привод поднимается, оборачиваемся чаще: шаг сброса делается
          * раз в виток, и на секундном опросе готовность замечалась бы с
@@ -107,8 +133,10 @@ int srv_run(http_cfg_t *hc, net_cfg_t *nc, int once)
         {   int any_stream = 0;
             for (i = 0; i < nc_used; i++) if (c[i].stream) any_stream = 1;
             /* Поток кадров: витки по 2 мс, чтобы кадр уходил почти сразу после появления. */
+            int any_wait = 0;
+            for (i = 0; i < nc_used; i++) if (http_rq_waiting(c[i].rq)) any_wait = 1;
             r = poll(p, (unsigned)nfds,
-                     any_stream ? 2 : ata_drive_state() == ATA_DRIVE_RESET ? 200 : 1000);
+                     any_stream ? 2 : any_wait ? 10 : (ata_drive_state() == ATA_DRIVE_RESET || full) ? 200 : 1000);
         }
         if (srv_stopped) break;
         hangwd_beat(HW_SERVE);      /* виток сделан: сторож зависаний (hangwd.h) видит, что сервер жив */
@@ -136,7 +164,7 @@ int srv_run(http_cfg_t *hc, net_cfg_t *nc, int once)
             /* 1 — закрыть как обычно (ответ с Connection: close должен
              * дойти целиком), 2 — бросить (close_now). */
             drop[i] = 0;
-            if (ev & (POLLHUP | POLLERR | POLLNVAL)) drop[i] = 2;
+            if (ev & (POLLHUP | POLLERR | POLLNVAL)) { drop[i] = 2; hangwd_note("poll hup/err", ev, c[i].fd); }
             else if (c[i].stream) {
                 char junk[32];
                 c[i].last = t;
@@ -144,29 +172,63 @@ int srv_run(http_cfg_t *hc, net_cfg_t *nc, int once)
                 if ((ev & POLLIN) && recv(c[i].fd, junk, sizeof junk, MSG_DONTWAIT) == 0) drop[i] = 2;
                 else if (http_stream_tick(c[i].fd) < 0) drop[i] = 2;
             }
-            else if (ev & POLLIN) {
+            else if ((ev & POLLIN) || http_rq_waiting(c[i].rq)) {
                 int rq;
-                c[i].last = t;
+                if (ev & POLLIN) c[i].last = t;
+                if (!c[i].is_nbd) {
+                    /* Принять, что уже пришло, не ожидая остального (http.c):
+                     * медленный клиент не держит цикл. Запрос идёт в обработчик,
+                     * когда принят целиком. */
+                    int f;
+                    if (!c[i].rq && !(c[i].rq = http_rq_new((uint32_t)t))) {
+                        drop[i] = 2; hangwd_note("no memory for request", c[i].fd, 0);
+                        continue;
+                    }
+                    f = http_rq_feed(c[i].fd, c[i].rq);
+                    if (f < 0) {
+                        /* клиент закрыл соединение между запросами (combo.py после заливки): штатно */
+                        if (http_rq_empty(c[i].rq)) drop[i] = 1;
+                        else { int b, a = http_rq_diag(c[i].rq, &b); drop[i] = 2; hangwd_note("request closed while receiving", a, b); }
+                        continue;
+                    }
+                    if (f == 0) {
+                        if (http_rq_expired(c[i].rq)) {
+                            int b, a = http_rq_diag(c[i].rq, &b);
+                            drop[i] = 2;
+                            hangwd_note("request receive deadline", a, b);
+                        }
+                        continue;
+                    }
+                }
                 hangwd_in_request(1);
                 if (c[i].is_nbd) hangwd_request("NBD", "");
-                rq = c[i].is_nbd ? nbd_request(c[i].fd, nc) : http_request(c[i].fd, hc);
+                rq = c[i].is_nbd ? nbd_request(c[i].fd, nc) : http_request(c[i].fd, hc, c[i].rq);
                 hangwd_in_request(0);
+                if (c[i].rq) { http_rq_free(c[i].rq); c[i].rq = 0; }
                 if (rq == 2 && !c[i].is_nbd) {          /* запрос оставил соединение потоком кадров */
                     int k;
                     for (k = 0; k < nc_used; k++)       /* зритель один: прежний поток закрыть */
                         if (k != i && c[k].stream) drop[k] = 2;
                     c[i].stream = 1;
                     drop[i] = 0;
-                } else drop[i] = rq < 0;
+                } else { drop[i] = rq < 0; if (rq < 0) hangwd_note("request failed, close", c[i].fd, (int)(t - c[i].last)); }
+            }
+            else if (c[i].rq && http_rq_expired(c[i].rq)) {
+                /* байт за байтом, но не дошёл: срок заголовка и тела */
+                int b, a = http_rq_diag(c[i].rq, &b);
+                drop[i] = 2;
+                hangwd_note("request receive deadline", a, b);
             }
             else if (!c[i].is_nbd && t - c[i].last > HTTP_IDLE_S) {
                 /* Простаивающее соединение браузера занимает место. У NBD так
                  * нельзя: смонтированный диск может молчать часами. */
                 drop[i] = 2;
+                hangwd_note("idle close", c[i].fd, (int)(t - c[i].last));
             }
         }
         {   int w = 0;
             for (i = 0; i < nc_used; i++) {
+                if (drop[i]) { http_rq_free(c[i].rq); c[i].rq = 0; }
                 if (drop[i] == 2) { if (c[i].stream) http_stream_closed(c[i].fd); close_now(c[i].fd); done++; }
                 else if (drop[i]) { if (c[i].stream) http_stream_closed(c[i].fd); close(c[i].fd); done++; }
                 else c[w++] = c[i];
@@ -188,15 +250,18 @@ int srv_run(http_cfg_t *hc, net_cfg_t *nc, int once)
              * дела не доходило — новые соединения получали сброс, пока
              * давние не протухнут. */
             if (nc_used >= MAX_CONNS) {
-                k = oldest_http(c, nc_used);
-                if (k >= 0) { close_now(c[k].fd); c[k] = c[--nc_used]; }
+                k = oldest_http(c, nc_used, t, EVICT_IDLE_S);
+                if (k < 0) continue;    /* ждать в очереди ядра */
+                if (k >= 0) { hangwd_note("evict oldest (full)", nc_used, (int)(t - c[k].last)); http_rq_free(c[k].rq); close_now(c[k].fd); c[k] = c[--nc_used]; }
             }
             fd = accept(lfd[i], (struct sockaddr *)&peer, &plen);
             if (fd < 0) {
                 /* Гнёзд или памяти нет — отдать самое давнее соединение
                  * браузера, чтобы следующая попытка клиента прошла. */
                 if ((errno == ENFILE || errno == EMFILE || errno == ENOMEM) &&
-                    (k = oldest_http(c, nc_used)) >= 0) {
+                    (k = oldest_http(c, nc_used, t, 0)) >= 0) {
+                    hangwd_note("evict oldest (accept failed)", errno, nc_used);
+                    http_rq_free(c[k].rq);
                     close_now(c[k].fd);
                     c[k] = c[--nc_used];
                 }
@@ -271,6 +336,7 @@ int srv_run(http_cfg_t *hc, net_cfg_t *nc, int once)
             c[nc_used].fd     = fd;
             c[nc_used].is_nbd = (lkind[i] == 1);
             c[nc_used].stream = 0;
+            c[nc_used].rq     = 0;
             c[nc_used].last   = t;
             nc_used++;
         }
@@ -278,7 +344,7 @@ int srv_run(http_cfg_t *hc, net_cfg_t *nc, int once)
         if (once && done) break;
     }
 
-    for (i = 0; i < nc_used; i++) close(c[i].fd);
+    for (i = 0; i < nc_used; i++) { http_rq_free(c[i].rq); close(c[i].fd); }
     for (i = 0; i < nl; i++) close(lfd[i]);
     return 0;
 }

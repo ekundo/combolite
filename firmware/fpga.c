@@ -238,6 +238,18 @@ int fpga_flash(int flags, sspi_report *rep, const char **msg)
     return rc;
 }
 
+uint32_t fpga_chip_id(void)
+{
+    const jtag_prog_io *jp = fpga_jtag_claim();
+    const sspi_io *io;
+    uint32_t id = 0;
+
+    if (jp) { id = jtag_idcode(jp->jtag); fpga_jtag_release(); return id; }
+    io = fpga_io_claim();
+    if (io) { id = sspi_idcode(io); fpga_io_release(); }
+    return id;
+}
+
 int fpga_json(char *out, int max)
 {
     const jtag_prog_io *jp = fpga_jtag_claim();

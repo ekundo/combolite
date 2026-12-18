@@ -157,6 +157,9 @@ void board_kd_swap(int on);          /* BOOTQ: 1 — подменить кваз
  * битстрим, ПЛИС не загружена, обрыв SPI). */
 int     board_probe(void);
 int     board_present(void);        /* последний board_probe удался */
+/* JTAG в руках у ESP (прошивка ПЛИС, XVC) или с его отпускания не прошла секунда: ПЛИС в конфигурации, шина
+ * мусорная. Задачи, ходящие в ПЛИС по расписанию (блиттер, такт), в это время пропускают шаги (jtag_esp.c). */
+int     fpga_jtag_busy(void);
 uint8_t board_features(void);       /* BF_*, ноль без board_present */
 uint8_t board_features2(void);      /* BF2_* */
 int     board_rev5(void);           /* битстрим rev5: джойстики, ВГ93 у ESP, винт в ПЛИС */

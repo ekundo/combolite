@@ -149,7 +149,9 @@ class Board:
         держит четыре записи), она отвечает 401 «no live session»: берём новый
         вызов и повторяем запрос один раз."""
         st, out = self._once(method, path, body)
-        if st == 401 and b'no live session' in out:
+        for _ in range(3):      # много клиентов делят таблицу сессий: новый вызов тоже можно вытеснить
+            if not (st == 401 and b'no live session' in out):
+                break
             self.c.close()
             self.c = http.client.HTTPConnection(HOST, PORT, timeout=180)
             self.login()

@@ -121,11 +121,27 @@ static const esp_partition_t *part;  /* куда пишем */
 static size_t want, done;
 static int kind = -1;
 
+static int www_off;     /* раздел www отмонтирован ota_begin и ещё не возвращён */
+
+/* Смонтировать www обратно. Звать в любом случае после ota_begin(OTA_WWW): при неудаче морда испорчена, но раздел
+ * должен быть доступен, иначе и попытку повторить будет неоткуда. fail() тоже обязана вернуть его: отказ записи
+ * (ota_write) сбрасывает kind, и ota_finish после этого уже не доходила до монтирования, морда исчезала до перезагрузки. */
+static void www_mount(void)
+{
+    esp_vfs_spiffs_conf_t fs = { .base_path = "/www", .partition_label = "www",
+                                 .max_files = 4, .format_if_mount_failed = false };
+    if (!www_off) return;
+    www_off = 0;
+    esp_vfs_spiffs_register(&fs);
+    ota_www_tag();              /* морда другая - и метка ETag другая */
+}
+
 static int fail(const char *why)
 {
     TAG_ERR = why;
     if (kind == OTA_APP && app_h) { esp_ota_abort(app_h); app_h = 0; }
     kind = -1;
+    www_mount();
     return -1;
 }
 
@@ -150,6 +166,7 @@ int ota_begin(int what, size_t len)
            оставила бы файловую систему при старом представлении о диске.
            Морда на это время недоступна — она и лежит в этом разделе. */
         esp_vfs_spiffs_unregister("www");
+        www_off = 1;
         if (esp_partition_erase_range(part, 0, part->size) != ESP_OK)
             return fail("cannot erase the www partition");
     }
@@ -200,14 +217,7 @@ int ota_finish(int ok)
     }
 
     kind = -1;
-    /* Смонтировать обратно в любом случае: при неудаче морда испорчена, но
-       раздел должен быть доступен — иначе и попытку повторить будет неоткуда. */
-    {
-        esp_vfs_spiffs_conf_t fs = { .base_path = "/www", .partition_label = "www",
-                                     .max_files = 4, .format_if_mount_failed = false };
-        esp_vfs_spiffs_register(&fs);
-        ota_www_tag();          /* морда другая — и метка ETag другая */
-    }
+    www_mount();
     if (!ok) { if (!TAG_ERR) TAG_ERR = "signature did not match"; return -1; }
     return 0;
 }

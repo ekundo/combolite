@@ -34,6 +34,10 @@ typedef struct {
     /* Прошивка ПЛИС (rev4): образ CJED, как его собирает combo.py fpga из
      * .jed (fw/fpga.h). Её нет в манифесте rev2: там ПЛИС прошивает мак. */
     man_part_t fpga;
+    /* То же для кристалла LCMXO2-7000HC (rev5): плата собирается и с HE, и с HC (резистор R114 на пятаки 2-3, ядро
+     * 3,3 В), а образ у них разный: свой IDCODE и своя раскладка. Какой качать, решает IDCODE кристалла
+     * (manifest_fpga). Строка «fpga-hc=»; «fpga=» - HE. */
+    man_part_t fpga_hc;
     /* Сколько байт от начала покрыто подписью — всё до строки «sig=». */
     size_t     signed_len;
     uint8_t    sig[MAN_SIG_MAX];
@@ -42,6 +46,13 @@ typedef struct {
 
 /* Разобрать. 0 — годен, отрицательное — нет; описание в manifest_error(). */
 int manifest_parse(const char *text, size_t len, manifest_t *out);
+
+#define IDCODE_7000HC 0x012BD043u   /* LCMXO2-7000HC; у 7000HE - 0x012B5043 (tools/combo.py JED_PARTS) */
+
+/* Образ ПЛИС для кристалла с этим IDCODE: HC - fpga_hc, любой другой - fpga. Не «есть ли образ»: поле может быть
+ * пустым (have == 0), это решает вызывающий. Образ не того кристалла плата всё равно не прошьёт (jtag_prog.c сверяет
+ * IDCODE до стирания), но качать его зря незачем. */
+const man_part_t *manifest_fpga(const manifest_t *m, uint32_t idcode);
 
 /* Стоит ли обновляться: версия в манифесте отличается от нынешней.
  *

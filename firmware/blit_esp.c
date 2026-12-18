@@ -94,6 +94,8 @@ static uint32_t page_xa(int page)
     return page == BLIT_PAGE_VRAM ? 0x80000u : (uint32_t)page << 16;
 }
 
+static unsigned kd_read_fail, kd_read_retry;   /* блок КД не пришёл: дважды подряд; пришёл со второй попытки */
+
 static void kd_read(void *u, int page, uint16_t addr, uint16_t len, uint8_t *buf)
 {
     (void)u;
@@ -102,10 +104,25 @@ static void kd_read(void *u, int page, uint16_t addr, uint16_t len, uint8_t *buf
         uint32_t n = COMBO_SECTOR - off;
         if (n > len) n = len;
         plock(1);                       /* замок — на блок: винт не ждёт долго */
-        combo_xaddr(page_xa(page) | base);
-        combo_block_read_n(0);
-        if (combo_block_wait() < 0) memset(blk, 0xFF, sizeof blk);
-        else combo_buf_read_n(0, blk);
+        /* Блок не пришёл за срок: один повтор. Подстановка 0xFF вместо данных читалась ядром как испорченное
+         * кольцо (E_RING) и выключала слой до следующего INIT; случайный сбой шины этого не стоит. Если и
+         * повтор не удался, 0xFF остаётся (ядро решит само), а сбой считается и виден в журнале. */
+        {
+            int try_;
+            for (try_ = 0; try_ < 2; try_++) {
+                combo_xaddr(page_xa(page) | base);
+                combo_block_read_n(0);
+                if (combo_block_wait() >= 0) { combo_buf_read_n(0, blk); break; }
+            }
+            if (try_ == 2) {
+                memset(blk, 0xFF, sizeof blk);
+                if (++kd_read_fail % 16 == 1)
+                    ESP_LOGW(TAG, "kd_read: block did not arrive twice (%u times, %u saved by a retry), 0xFF given to the core",
+                             (unsigned)kd_read_fail, (unsigned)kd_read_retry);
+            } else if (try_) {
+                kd_read_retry++;
+            }
+        }
         memcpy(buf, blk + off, n);
         plock(0);
         buf += n; addr = (uint16_t)(addr + n); len = (uint16_t)(len - n);
@@ -340,7 +357,7 @@ static void blit_task(void *arg)
          * запрос ждал бы своего шага до 2 мс сверх опроса такта (фаза
          * двух задач случайна). Теперь от запроса до ответа — 0..2 мс. */
         ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(2));
-        if (!board_present() || !board_rev5()) continue;
+        if (!board_present() || !board_rev5() || fpga_jtag_busy()) continue;
         step();
         if (++n % 500 == 0) combo_blit_ctl(1, fpga_page, 0);   /* признак g: перезаливка ПЛИС его снимает */
     }
