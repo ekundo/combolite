@@ -64,6 +64,7 @@ static FILE *img;
  * и пишет через него: без замка fread шёл по уже освобождённому FILE и дескриптору FatFs (аудит падений 18.12.2026). */
 static SemaphoreHandle_t img_mx;
 static char  img_path[96];
+static void (*wr_hook)(void);              /* после записи сектора в файл: винт забывает открытые файлы (hdd_esp.c) */
 static int   img_ro;
 static volatile int cyl, cur_cyl = -1, cur_side = -1;
 static uint8_t *buf[2];                     /* поток I2S: текущий и запасной */
@@ -195,6 +196,7 @@ static void take_write(size_t n)
         fflush(img);
         xSemaphoreGive(img_mx);
         cur_cyl = -1;                           /* поток — собрать заново */
+        if (wr_hook) wr_hook();
         ESP_LOGI(TAG, "sector %d/%d/%d written", cyl, cur_side, best);
     } else {
         xSemaphoreGive(img_mx);
@@ -218,6 +220,18 @@ static void vfd_task(void *arg)
         i2s_channel_write(tx, buf[cur], MFM_BYTES, &done, portMAX_DELAY);
         while (xQueueReceive(wr_q, &n, 0) == pdTRUE) { take_write(n); arm_rx(); }
     }
+}
+
+void vfd_invalidate(void) { cur_cyl = -1; }
+void vfd_set_write_hook(void (*cb)(void)) { wr_hook = cb; }
+int vfd_is_path(const char *path)
+{
+    int r;
+    if (!img_mx) return 0;
+    xSemaphoreTake(img_mx, portMAX_DELAY);
+    r = img && !strcmp(img_path, path);
+    xSemaphoreGive(img_mx);
+    return r;
 }
 
 int vfd_start(const char *path, int read_only)

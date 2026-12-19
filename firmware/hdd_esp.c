@@ -838,9 +838,25 @@ static void dav_apply(void)
     dav_config(dav_ready() ? MOUNT : 0, dav_ready(), cfg.dav_hash);
 }
 
+/* Один и тот же .fdd живёт и дискетой винта, и образом виртуального дисковода, у каждого свой FILE и свои буферы
+ * (19.12.2026). Приоритет у дисковода: пока образ в нём смонтирован, запись в него по пути винта отклоняется (у машины
+ * ошибка диска, как на дискете с защитой от записи), читать с винта можно. Правку файла через дисковод винт забывает:
+ * закрывает открытые файлы и упреждённый сектор. */
+static void fdd_changed(void) { ataf_forget(); hdd_emu_invalidate(); }
+static int hfold_guard(int n)
+{
+    const char *nm = hfold_name(n);
+    char p[sizeof FDD_DIR + REV5_NAME_MAX + 1];
+    if (!nm) return 0;
+    snprintf(p, sizeof p, FDD_DIR "/%s", nm);
+    return vfd_is_path(p);
+}
+
 /* Виртуальный дисковод: образ из папки fdd, буква — в ПЛИС. */
 static void vfd_apply(void)
 {
+    vfd_set_write_hook(fdd_changed);
+    hfold_set_write_guard(hfold_guard);
     char p[sizeof FDD_DIR + REV5_NAME_MAX + 1];
     int on = card && cfg.vfd_letter && cfg.vfd[0];
     if (on) {
@@ -848,6 +864,7 @@ static void vfd_apply(void)
         on = vfd_start(p, 0) == 0;
     } else vfd_stop();
     board_set_vfd(on ? cfg.vfd_letter : 0);
+    fdd_changed();
 }
 
 /* Статика по указателю для зеркала экрана (fw/board.h: бордюр, номер кадра,
@@ -1856,6 +1873,17 @@ static void rev5_json(char *o, int len)
                           hdd_vlog[k].idx, hdd_vlog[k].n, hdd_vlog[k].w, hdd_vlog[k].r);
         snprintf(vlog_json + m, sizeof vlog_json - (size_t)m, "]");
     }
+    char alog_json[HDD_ALOG * 44 + 8];
+    {   int k, m = 0, cnt = hdd_alog_n < HDD_ALOG ? (int)hdd_alog_n : HDD_ALOG;
+        uint32_t first = hdd_alog_n - (uint32_t)cnt;
+        m += snprintf(alog_json + m, sizeof alog_json - (size_t)m, "[");
+        for (k = 0; k < cnt; k++) {
+            const hdd_abort_t *a = &hdd_alog[(first + (uint32_t)k) % HDD_ALOG];
+            m += snprintf(alog_json + m, sizeof alog_json - (size_t)m, "%s[%u,%u,%u,%u,%u,%u]", k ? "," : "",
+                          (unsigned)a->ms, (unsigned)a->lba, a->why, a->cmd, a->flags, a->idx);
+        }
+        snprintf(alog_json + m, sizeof alog_json - (size_t)m, "]");
+    }
     static const char *st[] = { "ok", "error", "knocked", "busy" };
     int n = 0;
 
@@ -1874,16 +1902,16 @@ static void rev5_json(char *o, int len)
     n += snprintf(o + n, (size_t)(len - n),
                   ",\"job\":{\"kind\":\"%s\",\"name\":\"%s\",\"drive\":%d,\"state\":\"%s\","
                   "\"cyl\":%d,\"of\":%d,\"tracks\":%d,\"at\":[%d,%d,%d],\"status\":%u},"
-                  "\"emu\":{\"cmds\":%u,\"rd\":%u,\"wr\":%u,\"err\":%u,\"aborted\":%u,\"pre_hit\":%u,\"resets\":%u,"
-                  "\"vfail\":%u,\"vgave\":%u,\"vrd\":%u,\"last\":%u,\"vlog\":%s}}\n",
+                  "\"emu\":{\"cmds\":%u,\"rd\":%u,\"wr\":%u,\"err\":%u,\"aborted\":%u,\"pre_hit\":%u,\"pre_stale\":%u,\"resets\":%u,"
+                  "\"vfail\":%u,\"vgave\":%u,\"vrd\":%u,\"last\":%u,\"vlog\":%s,\"prefetch\":%d,\"alog\":%s}}\n",
                   job_kind, job_name, job_drive,
                   job_run ? "run" : !job_kind[0] ? "none" : st[job_rc == 0 ? 0 : -job_rc],
                   job_cyl, job_of, job_rep.tracks, job_rep.cyl, job_rep.side, job_rep.sec,
                   job_rep.status,
                   (unsigned)hdd_emu_stat.cmds, (unsigned)hdd_emu_stat.rd, (unsigned)hdd_emu_stat.wr,
-                  (unsigned)hdd_emu_stat.err, (unsigned)hdd_emu_stat.aborted, (unsigned)hdd_emu_stat.pre_hit,
+                  (unsigned)hdd_emu_stat.err, (unsigned)hdd_emu_stat.aborted, (unsigned)hdd_emu_stat.pre_hit, (unsigned)hdd_emu_stat.pre_stale,
                   (unsigned)hdd_emu_stat.resets, (unsigned)hdd_emu_stat.vfail, (unsigned)hdd_emu_stat.vgave, (unsigned)hdd_emu_stat.vrd,
-                  (unsigned)hdd_emu_stat.last_cmd, vlog_json);
+                  (unsigned)hdd_emu_stat.last_cmd, vlog_json, hdd_emu_prefetch, alog_json);
 }
 
 int rev5_api(const char *method, const char *path, const char *query, char *out, int outlen)
@@ -1894,6 +1922,7 @@ int rev5_api(const char *method, const char *path, const char *query, char *out,
     if (!post) { snprintf(out, (size_t)outlen, "POST only"); return 400; }
     if (!strcmp(path, "/api/rev5")) {
         rev5_cfg_t c = cfg;
+        hdd_emu_prefetch = (int)qnum(query, "prefetch", hdd_emu_prefetch) != 0;
         c.kd_vvod = (uint8_t)qnum(query, "kd_vvod", c.kd_vvod);
         c.kd_save = (uint8_t)qnum(query, "kd_save", c.kd_save);
         qstr(query, "kd1", c.kd1, sizeof c.kd1);

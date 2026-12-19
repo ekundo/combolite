@@ -27,6 +27,23 @@
 hdd_emu_stat_t hdd_emu_stat;
 hdd_vdiff_t hdd_vlog[HDD_VLOG];
 uint32_t hdd_vlog_n;
+int hdd_emu_prefetch = 1;
+hdd_abort_t hdd_alog[HDD_ALOG];
+uint32_t hdd_alog_n;
+static uint8_t  cur_cmd;                /* что исполняется и какой сектор ждём: для журнала выходов */
+static uint32_t cur_lba;
+static uint32_t cur_idx;
+
+static void alog(uint8_t why, uint8_t f)
+{
+    hdd_abort_t *a = &hdd_alog[hdd_alog_n++ % HDD_ALOG];
+    a->ms = link_ms();
+    a->lba = cur_lba + cur_idx;
+    a->why = why;
+    a->cmd = cur_cmd;
+    a->flags = f;
+    a->idx = (uint8_t)cur_idx;
+}
 
 static const hdd_disk_t *disk;
 static uint16_t cur_heads, cur_spt;     /* после INITIALIZE DEVICE PARAMETERS */
@@ -57,15 +74,17 @@ static int finish_err(uint8_t err)
 static int wait_done(void)
 {
     uint32_t t0 = link_ms();
+    uint8_t f = 0;
     for (;;) {
-        uint8_t st = combo_status(), f;
-        if (!(st & ST_ALIVE)) return -1;
+        uint8_t st = combo_status();
+        if (!(st & ST_ALIVE)) { alog(4, f); return -1; }
         if (st & ST_EMU) {
-            if (combo_emu_flags(&f) < 0) return -1;
-            if (f & (EF_RESET | EF_PEND)) { hdd_emu_stat.aborted++; return -1; }
+            if (combo_emu_flags(&f) < 0) { alog(4, f); return -1; }
+            if (f & EF_RESET) { hdd_emu_stat.aborted++; alog(1, f); return -1; }
+            if (f & EF_PEND)  { hdd_emu_stat.aborted++; alog(2, f); return -1; }
             if (f & EF_DONE) return 0;
         }
-        if (link_ms() - t0 > WAIT_MS) { hdd_emu_stat.aborted++; return -1; }
+        if (link_ms() - t0 > WAIT_MS) { hdd_emu_stat.aborted++; alog(3, f); return -1; }
         link_delay_us(20);
     }
 }
@@ -141,6 +160,7 @@ static int addr_of(const uint8_t *r, uint32_t *lba)
  * по сектору подряд, и следующая команда тогда уходит без карты и без
  * перекладки в ПЛИС (rev4-fb: 2,4 мс карта + 1 мс буфер на сектор). */
 static int      pre_ok, pre_buf;
+static uint8_t  pre_copy[COMBO_SECTOR];    /* что ESP положила в буфер ПЛИС упреждением: сверка перед выдачей */
 static uint32_t pre_lba;
 
 void hdd_emu_invalidate(void) { pre_ok = 0; }
@@ -185,20 +205,34 @@ static int data_in(uint32_t lba, uint32_t n, const uint8_t *src)
     uint32_t i;
     int b = 0;
 
+    cur_lba = lba; cur_idx = 0;
     if (src) {
         if (pre_ok && pre_buf == 0) pre_ok = 0;
         swap_into(wire_, src);
         if (put_checked(b, wire_) != 0) return finish_err(E_IDNF);
     }
-    else if (pre_ok && pre_lba == lba) {        /* уже лежит */
-        b = pre_buf;
-        pre_ok = 0;
-        hdd_emu_stat.pre_hit++;
+    else {
+        int hit = 0;
+        /* Между командами замок винта отпущен, и те же два буфера ПЛИС берут блиттер, снимки экрана и квазидиск
+         * (blit_esp.c, hdd_esp.c, kvaz_img.c): лежащий в буфере упреждённый сектор могли затереть, а pre_ok остался.
+         * Отдавать без сверки нельзя: машина получала чужие данные вместо сектора (FM, каталог 0008, 19.12.2026). */
+        if (pre_ok && pre_lba == lba) {
+            static uint8_t rb[COMBO_SECTOR];
+            combo_buf_read_n(pre_buf, rb);
+            if (!memcmp(rb, pre_copy, COMBO_SECTOR)) hit = 1;
+            else { hdd_emu_stat.pre_stale++; alog(5, 0); pre_ok = 0; }
+        }
+        if (hit) {                              /* уже лежит */
+            b = pre_buf;
+            pre_ok = 0;
+            hdd_emu_stat.pre_hit++;
+        }
+        else if (load(b, lba) != 0) return finish_err(E_IDNF);
     }
-    else if (load(b, lba) != 0) return finish_err(E_IDNF);
     post(S_OK | S_DRQ, (uint8_t)(EMU_GO | (b ? EMU_BUF1 : 0)));
     for (i = 1; i < n; i++) {
         int rc = load(b ^ 1, lba + i);
+        cur_idx = i - 1;
         if (wait_done() < 0) return -1;
         if (rc != 0) return finish_err(E_IDNF);
         b ^= 1;
@@ -206,9 +240,11 @@ static int data_in(uint32_t lba, uint32_t n, const uint8_t *src)
         hdd_emu_stat.rd++;
     }
     /* машина читает буфер b — следующий сектор в соседний */
-    if (!src && lba + n < disk->sectors && load(b ^ 1, lba + n) == 0) {
+    if (hdd_emu_prefetch && !src && lba + n < disk->sectors && load(b ^ 1, lba + n) == 0) {
         pre_ok = 1; pre_buf = b ^ 1; pre_lba = lba + n;
+        memcpy(pre_copy, wire_, COMBO_SECTOR);
     }
+    cur_idx = n - 1;
     if (wait_done() < 0) return -1;
     hdd_emu_stat.rd++;
     return post(S_OK, 0);
@@ -221,8 +257,10 @@ static int data_out(uint32_t lba, uint32_t n)
     int b = 0;
 
     pre_ok = 0;                                 /* буферы займёт машина, а сектор мог смениться */
+    cur_lba = lba;
     post(S_OK | S_DRQ, EMU_GO | EMU_DIR);
     for (i = 0; i < n; i++) {
+        cur_idx = i;
         if (wait_done() < 0) return -1;
         if (i + 1 < n)
             post(S_OK | S_DRQ, (uint8_t)(EMU_GO | EMU_DIR | (b ? 0 : EMU_BUF1)));
@@ -247,6 +285,7 @@ static int serve(const uint8_t *r)
     combo_emu_post(0x80, EMU_TAKE | EMU_MASTER);
     hdd_emu_stat.cmds++;
     hdd_emu_stat.last_cmd = c;
+    cur_cmd = c; cur_lba = 0; cur_idx = 0;
     switch (c) {
     case 0xEC: {                                /* IDENTIFY DEVICE */
         static uint8_t id[COMBO_SECTOR];

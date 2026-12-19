@@ -21,6 +21,7 @@ static char *names[HFOLD_MAX + 1];                 /* [n] — имя диске�
  * (через мост rev4-fb — десятки миллисекунд, 07.11.2026). */
 static uint8_t no_lbl[(HFOLD_MAX + 8) / 8];
 static int  last_n;                                /* наибольший номер */
+static int (*wr_guard)(int n);
 static uint8_t tmpl[2 * SEC];
 static int  have_tmpl;
 
@@ -233,7 +234,10 @@ int hfold_write(uint32_t lba, const uint8_t *buf)
         int n2, sn = 0;
         if (!sys_name[0]) return 0;
         for (n2 = 1; n2 <= last_n && !sn; n2++) if (names[n2] && !strcmp(names[n2], sys_name)) sn = n2;
-        if (sn) return file_write(open_disk(sn, 1), (long)(lba - 2), buf);
+        if (sn) {
+            if (wr_guard && wr_guard(sn)) return -1;
+            return file_write(open_disk(sn, 1), (long)(lba - 2), buf);
+        }
         if (!(f = open_side(".", sys_name, "r+b"))) return -1;
         rc = file_write(f, (long)(lba - 2), buf);
         fclose(f);
@@ -241,7 +245,10 @@ int hfold_write(uint32_t lba, const uint8_t *buf)
     }
     n = (lba - HFOLD_FIRST) / HFOLD_DISK_SEC + 1;
     k = (lba - HFOLD_FIRST) % HFOLD_DISK_SEC;
-    if (k < 1568) return file_write(open_disk((int)n, 1), (long)(HFOLD_SYS_SEC + k), buf);
+    if (k < 1568) {
+        if (wr_guard && wr_guard((int)n)) return -1;
+        return file_write(open_disk((int)n, 1), (long)(HFOLD_SYS_SEC + k), buf);
+    }
     if (k == 1568 && hfold_name((int)n)) {
         char p[sizeof dir_path + 8];
         FILE *f;
@@ -264,6 +271,7 @@ int hfold_write(uint32_t lba, const uint8_t *buf)
 /* Метку могли положить или убрать снаружи (sd put в .lbl): память «метки
  * нет» тоже забыть, иначе новая метка не видна до пересборки списка. */
 void hfold_forget(void) { close_cur(); memset(no_lbl, 0, sizeof no_lbl); }
+void hfold_set_write_guard(int (*cb)(int n)) { wr_guard = cb; }
 
 /* Системная область — из другого образа: после пересборки первой по
  * алфавиту может стать другая дискета. */

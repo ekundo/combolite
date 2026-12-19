@@ -41,12 +41,24 @@ void hdd_emu_invalidate(void);           /* сектор на диске сме�
 /* Счётчики для журнала и морды. */
 /* vfail — сколько раз сектор не совпал при чтении буфера ПЛИС обратно после записи по SPI
  * (перезаписывается до четырёх раз), vgave — сколько раз не удалось и за четыре, vrd — ошибка пришлась на чтение обратно. */
-typedef struct { uint32_t cmds, rd, wr, err, aborted, pre_hit, resets, vfail, vgave, vrd; uint8_t last_cmd; } hdd_emu_stat_t;
+typedef struct { uint32_t cmds, rd, wr, err, aborted, pre_hit, resets, vfail, vgave, vrd, pre_stale; uint8_t last_cmd; } hdd_emu_stat_t;
 /* Последние расхождения записи в буфер: первый отличный байт, сколько байт отличается, что писали и что прочли. */
 #define HDD_VLOG 8
 typedef struct { uint16_t idx, n; uint8_t w, r; } hdd_vdiff_t;
 extern hdd_vdiff_t hdd_vlog[HDD_VLOG];
 extern uint32_t hdd_vlog_n;
 extern hdd_emu_stat_t hdd_emu_stat;
+
+/* Упреждающее чтение (pre_ok, hdd_emu.c): 1 - включено. Переключатель на время поиска порчи секторов
+ * каталога при занятом ESP (19.12.2026): POST /api/rev5?prefetch=0|1 (по умолчанию 1). */
+extern int hdd_emu_prefetch;
+
+/* Журнал выходов wait_done: кто и когда бросил обмен. why: 1 сброс машины (EF_RESET), 2 новая команда
+ * (EF_PEND), 3 молчание дольше WAIT_MS, 4 нет связи с ПЛИС. flags - EF_* на тот момент (последние
+ * прочитанные), cmd - исполняемая команда, lba - сектор, которого ждали, idx - его номер в команде. */
+#define HDD_ALOG 16
+typedef struct { uint32_t ms, lba; uint8_t why, cmd, flags, idx; } hdd_abort_t;
+extern hdd_abort_t hdd_alog[HDD_ALOG];
+extern uint32_t hdd_alog_n;
 
 #endif
