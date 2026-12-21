@@ -44,6 +44,12 @@ a{color:var(--a)}
 .g .ring::after{inset:11px}
 .g .ring b{font-size:16px;color:var(--fg)}
 .wide{grid-column:1/-1}
+.row{margin:10px 0}
+.row .t{display:flex;justify-content:space-between;gap:8px;font-size:14px}
+.row .t span:last-child{color:var(--mut);font-variant-numeric:tabular-nums;white-space:nowrap}
+.row.zero .t span:first-child{color:var(--mut)}
+.trk{background:var(--trk);border-radius:99px;height:10px;margin-top:5px;overflow:hidden}
+.fill{height:10px;border-radius:99px;min-width:0;box-shadow:inset 0 -2px 0 rgba(0,0,0,.12);transition:width .7s cubic-bezier(.2,.8,.2,1)}
 .foot{max-width:1000px;margin:26px auto 40px;padding:0 16px;color:var(--mut);font-size:13px}
 </style>
 </head>
@@ -78,6 +84,12 @@ const NAMES = {
   by_fpga: { '7000HE': 'MachXO2-7000HE', '7000HC': 'MachXO2-7000HC' },
   by_country: {},
 };
+const ALL = {
+  by_rev: ['rev2', 'rev4', 'rev5'], by_fpga: ['7000HE', '7000HC'], by_video: ['Q50', 'W60', 'Q60'],
+  by_ui: ['nc', 'windows'], by_boot: ['builtin', 'custom'], by_sd: ['none', '<4G', '4-16G', '16-64G', '>64G'],
+  by_hdd: ['none', 'file', 'folder'], by_disks: ['0', '1-10', '11-50', '>50'], by_mouse: ['none', 'right', 'left'],
+  by_wifi: ['excellent', 'good', 'weak', 'poor', 'none'], by_cable: ['0', '1', '2', '3'], by_kd: ['0', '1', '2'], by_lang: ['ru', 'en'],
+};
 const USAGE = { vfd: 'Виртуальный дисковод', pcm: 'Проигрыватель PCM', modem: 'Модем', vi53: 'Эмуляция ВИ53',
   auto: 'Автозапуск', devoff: 'Отключены устройства', kdsave: 'Запись квазидиска на карту', dav: 'WebDAV' };
 const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
@@ -90,12 +102,11 @@ function label(key, k) {
 }
 const COL = ['var(--c0)', 'var(--c1)', 'var(--c2)', 'var(--c3)', 'var(--c4)', 'var(--c5)'];
 const pct = (v, total) => { const p = total ? v * 100 / total : 0; return p < 10 && p > 0 ? p.toFixed(1) : String(Math.round(p)) };
-function donut(rows, total) {
-  let acc = 0, stops = [];
-  rows.forEach(([k, v], i) => { const c = k === 'Прочие' ? 'var(--trk)' : COL[i % COL.length], from = acc * 100 / total; acc += v;
-    stops.push(`${c} ${from}% ${acc * 100 / total}%`); });
-  const lg = rows.map(([k, v], i) => `<div><i style="background:${k === 'Прочие' ? 'var(--mut)' : COL[i % COL.length]}"></i><span title="${esc(k)}">${esc(k)}</span><em>${v} · ${pct(v, total)}%</em></div>`).join('');
-  return `<div class="dn"><div class="ring" style="background:conic-gradient(${stops.join(',')})"><b>${rows.length > 1 ? rows.length : pct(rows[0][1], total) + '%'}</b></div><div class="lg">${lg}</div></div>`;
+function rowsHtml(rows, total) {
+  return rows.map(([k, v], i) => {
+    const p = total ? v * 100 / total : 0;
+    return `<div class="row${v ? '' : ' zero'}"><div class="t"><span>${esc(k)}</span><span>${v} · ${pct(v, total)}%</span></div><div class="trk"><div class="fill" style="width:${p}%;background:${k === 'Прочие' ? 'var(--mut)' : COL[i % COL.length]}"></div></div></div>`;
+  }).join('');
 }
 function gauges(rows, total) {
   return `<div class="gauges">` + rows.map(([k, v]) => {
@@ -121,9 +132,13 @@ fetch(URL, { cache: 'no-cache' }).then(r => r.json()).then(s => {
     `<div class="tile"><div class="v">${Object.keys(s.by_country || {}).filter(k => k !== 'other' && k !== '??').length || '—'}</div><div class="l">стран с заметным числом плат</div></div>`;
   let h = '';
   for (const [key, title] of TITLES) {
-    const g = s[key]; if (!g) continue;
-    const rows = Object.entries(g).sort((a, b) => (a[0] === 'other') - (b[0] === 'other') || b[1] - a[1]).map(([k, v]) => [label(key, k), v]);
-    if (rows.length) h += `<div class="card"><h2>${title}</h2>${donut(rows, s.active)}</div>`;
+    const g = s[key] || {};
+    const keys = [...(ALL[key] || [])];
+    for (const k of Object.keys(g)) if (!keys.includes(k)) keys.push(k);   // fw, страны и неожиданное
+    const fixed = !!ALL[key];                      // у полей с известным набором порядок как в списке, у остальных по убыванию
+    keys.sort((a, b) => (a === 'other') - (b === 'other') || (fixed ? 0 : (g[b] || 0) - (g[a] || 0)));
+    const rows = keys.map(k => [label(key, k), g[k] || 0]);
+    if (rows.length) h += `<div class="card"><h2>${title}</h2>${rowsHtml(rows, s.active)}</div>`;
   }
   const u = Object.entries(s.usage || {}).map(([k, v]) => [USAGE[k] || k, v]);
   if (u.length) h += `<div class="card wide"><h2>Включено или использовалось</h2>${gauges(u, s.active)}</div>`;
