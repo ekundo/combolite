@@ -50,8 +50,8 @@ a{color:var(--a)}
 <body>
 <header class="hero"><div class="wrap">
 <h1>ComboLite: статистика</h1>
-<p>Анонимные данные плат, у которых включена статистика. Что именно отправляется и как отключить, написано в <a href="https://github.com/ekundo/combolite/blob/main/doc/TELEMETRY.md">TELEMETRY.md</a>.</p>
-<div class="odo" id="odo"></div><div class="odol">уникальных плат за 7 суток</div>
+<p>Анонимные данные плат, у которых включена статистика (счётчик считает все платы за всё время, диаграммы ниже: платы, выходившие на связь за последние 90 дней). Что именно отправляется и как отключить, написано в <a href="https://github.com/ekundo/combolite/blob/main/doc/TELEMETRY.md">TELEMETRY.md</a>.</p>
+<div class="odo" id="odo"></div><div class="odol">плат ComboLite всего</div>
 </div></header>
 <div class="tiles" id="tiles"></div>
 <div class="grid" id="grid"></div>
@@ -115,17 +115,18 @@ fetch(URL, { cache: 'no-cache' }).then(r => r.json()).then(s => {
   counter(s.total);
   const top = (g) => { const e = Object.entries(g || {}).filter(([k]) => k !== 'other').sort((a, b) => b[1] - a[1])[0]; return e ? e[0] : '—' };
   document.getElementById('tiles').innerHTML =
-    `<div class="tile"><div class="v">${s.usage && s.total ? Math.round(s.usage.pcm * 100 / s.total) : 0}%</div><div class="l">пользуются проигрывателем PCM</div></div>` +
-    `<div class="tile"><div class="v">${s.usage && s.total ? Math.round(s.usage.vfd * 100 / s.total) : 0}%</div><div class="l">пользуются виртуальным дисководом</div></div>` +
+    `<div class="tile"><div class="v">${s.recent}</div><div class="l">выходили на связь за 30 дней</div></div>` +
+    `<div class="tile"><div class="v">${s.usage && s.active ? Math.round(s.usage.pcm * 100 / s.active) : 0}%</div><div class="l">пользуются проигрывателем PCM</div></div>` +
+    `<div class="tile"><div class="v">${s.usage && s.active ? Math.round(s.usage.vfd * 100 / s.active) : 0}%</div><div class="l">пользуются виртуальным дисководом</div></div>` +
     `<div class="tile"><div class="v">${Object.keys(s.by_country || {}).filter(k => k !== 'other' && k !== '??').length || '—'}</div><div class="l">стран с заметным числом плат</div></div>`;
   let h = '';
   for (const [key, title] of TITLES) {
     const g = s[key]; if (!g) continue;
     const rows = Object.entries(g).sort((a, b) => (a[0] === 'other') - (b[0] === 'other') || b[1] - a[1]).map(([k, v]) => [label(key, k), v]);
-    if (rows.length) h += `<div class="card"><h2>${title}</h2>${donut(rows, s.total)}</div>`;
+    if (rows.length) h += `<div class="card"><h2>${title}</h2>${donut(rows, s.active)}</div>`;
   }
   const u = Object.entries(s.usage || {}).map(([k, v]) => [USAGE[k] || k, v]);
-  if (u.length) h += `<div class="card wide"><h2>Включено или использовалось</h2>${gauges(u, s.total)}</div>`;
+  if (u.length) h += `<div class="card wide"><h2>Включено или использовалось</h2>${gauges(u, s.active)}</div>`;
   document.getElementById('grid').innerHTML = h;
   document.getElementById('foot').textContent = 'Обновлено: ' + new Date().toLocaleString('ru') + '. «Прочие»: значения, которые встретились меньше чем у 5 плат, объединены, чтобы по таблице нельзя было узнать конкретную плату.';
 }).catch(() => { document.getElementById('foot').textContent = 'Данные недоступны.'; });
