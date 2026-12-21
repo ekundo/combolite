@@ -5,28 +5,49 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>ComboLite: статистика</title>
 <style>
-:root{--bg:#fff;--fg:#1f2328;--mut:#656d76;--bar:#2f6fd0;--trk:#e8ecf0;--ln:#d8dee4}
-@media(prefers-color-scheme:dark){:root{--bg:#0d1117;--fg:#e6edf3;--mut:#8b949e;--bar:#58a6ff;--trk:#21262d;--ln:#30363d}}
-body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.5 system-ui,sans-serif}
-main{max-width:900px;margin:0 auto;padding:24px 16px 48px}
-h1{font-size:28px;margin:0 0 4px}h2{font-size:18px;margin:0 0 10px}
-.mut{color:var(--mut);font-size:14px}
-.total{font-size:44px;font-weight:600;margin:16px 0 0}
-.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(380px,1fr));gap:16px;margin-top:24px}
-.card{border:1px solid var(--ln);border-radius:8px;padding:14px 16px}
-.row{display:grid;grid-template-columns:110px 1fr 44px;gap:8px;align-items:center;margin:4px 0;font-size:14px}
-.row b{font-weight:400;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.trk{background:var(--trk);border-radius:3px;height:12px}.fill{background:var(--bar);height:12px;border-radius:3px}
-.n{text-align:right;font-variant-numeric:tabular-nums}
+:root{--c0:#5b8def;--c1:#9a7cff;--c2:#2fc4a3;--c3:#ffb44a;--c4:#ff6f91;--c5:#46c2e6;--bg:#f6f8fb;--card:#fff;--fg:#17202a;--mut:#6b7785;--ln:#e3e8ef;--a:#2f6fd0;--b:#7c5cff;--trk:#edf1f6;--sh:0 1px 2px rgba(16,24,40,.05),0 4px 14px rgba(16,24,40,.05)}
+@media(prefers-color-scheme:dark){:root{--bg:#0b0f14;--card:#121821;--fg:#e8edf3;--mut:#8a97a6;--ln:#232c38;--a:#5b9bff;--b:#9a85ff;--trk:#1b2330;--sh:none}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif}
+a{color:var(--a)}
+.hero{background:linear-gradient(135deg,var(--a),var(--b));color:#fff;padding:44px 16px 84px}
+.wrap{max-width:1000px;margin:0 auto}
+.hero h1{margin:0;font-size:32px;letter-spacing:-.02em}
+.hero p{margin:8px 0 0;opacity:.88;max-width:640px}
+.hero a{color:#fff}
+.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:14px;margin:-56px auto 0;padding:0 16px;max-width:1000px}
+.tile{background:var(--card);border:1px solid var(--ln);border-radius:14px;padding:16px 18px;box-shadow:var(--sh)}
+.tile .v{font-size:34px;font-weight:650;letter-spacing:-.02em;line-height:1.1}
+.tile .l{color:var(--mut);font-size:13px;margin-top:4px}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:14px;margin:18px auto 0;padding:0 16px;max-width:1000px}
+.card{background:var(--card);border:1px solid var(--ln);border-radius:14px;padding:16px 18px;box-shadow:var(--sh)}
+.card h2{margin:0 0 10px;font-size:13px;font-weight:600;text-transform:uppercase;letter-spacing:.06em;color:var(--mut)}
+.dn{display:flex;gap:16px;align-items:center}
+.ring{flex:none;width:112px;height:112px;border-radius:50%;display:grid;place-items:center;position:relative}
+.ring::after{content:"";position:absolute;inset:20px;border-radius:50%;background:var(--card)}
+.ring b{position:relative;z-index:1;font-size:22px;font-weight:650;letter-spacing:-.02em}
+.lg{flex:1;min-width:0;display:grid;gap:6px;font-size:14px}
+.lg div{display:flex;align-items:center;gap:8px;min-width:0}
+.lg i{flex:none;width:10px;height:10px;border-radius:3px}
+.lg span{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.lg em{font-style:normal;color:var(--mut);font-variant-numeric:tabular-nums}
+.gauges{display:grid;grid-template-columns:repeat(auto-fill,minmax(96px,1fr));gap:14px 8px}
+.g{text-align:center;font-size:12px;color:var(--mut);line-height:1.25}
+.g .ring{width:76px;height:76px;margin:0 auto 6px}
+.g .ring::after{inset:11px}
+.g .ring b{font-size:16px;color:var(--fg)}
+.wide{grid-column:1/-1}
+.foot{max-width:1000px;margin:26px auto 40px;padding:0 16px;color:var(--mut);font-size:13px}
 </style>
 </head>
 <body>
-<main>
+<header class="hero"><div class="wrap">
 <h1>ComboLite: статистика</h1>
-<div class="mut">Анонимные данные плат, у которых включена статистика. Состав и условия: <a href="https://github.com/ekundo/combolite/blob/main/doc/TELEMETRY.md">TELEMETRY.md</a>. Плат за последние 7 суток; группы меньше 5 плат объединены в «other».</div>
-<div class="total" id="total">…</div><div class="mut" id="upd"></div>
+<p>Анонимные данные плат, у которых включена статистика. Что именно отправляется и как отключить, написано в <a href="https://github.com/ekundo/combolite/blob/main/doc/TELEMETRY.md">TELEMETRY.md</a>.</p>
+</div></header>
+<div class="tiles" id="tiles"></div>
 <div class="grid" id="grid"></div>
-</main>
+<div class="foot" id="foot">Загрузка…</div>
 <script>
 const URL = 'https://combolite-telemetry.ekundo.workers.dev/v1/stats';
 const TITLES = [
@@ -36,24 +57,63 @@ const TITLES = [
   ['by_mouse', 'Мышь'], ['by_wifi', 'Сигнал Wi-Fi'], ['by_cable', 'Шлейф дисковода'], ['by_kd', 'Образов квазидиска'],
   ['by_lang', 'Язык SETUP.COM'],
 ];
+const NAMES = {
+  by_ui: { nc: 'Norton Commander', windows: 'Windows' },
+  by_boot: { builtin: 'Встроенный (ПЗУ)', custom: 'Подставной' },
+  by_hdd: { none: 'Нет', file: 'Образ vector.hdd', folder: 'Папка fdd' },
+  by_mouse: { none: 'Нет', right: 'Правша', left: 'Левша' },
+  by_wifi: { excellent: 'Отличный', good: 'Хороший', weak: 'Слабый', poor: 'Плохой', none: 'Нет сети' },
+  by_cable: { 0: 'Шугарт', 1: 'ПК', 2: 'Шугарт, A:/B: переставлены', 3: 'ПК, A:/B: переставлены' },
+  by_lang: { ru: 'Русский', en: 'English' },
+  by_sd: { none: 'Нет карты' },
+  by_disks: { '0': 'Нет дискет' },
+  by_fpga: { '7000HE': 'MachXO2-7000HE', '7000HC': 'MachXO2-7000HC' },
+  by_country: {},
+};
 const USAGE = { vfd: 'Виртуальный дисковод', pcm: 'Проигрыватель PCM', modem: 'Модем', vi53: 'Эмуляция ВИ53',
   auto: 'Автозапуск', devoff: 'Отключены устройства', kdsave: 'Запись квазидиска на карту', dav: 'WebDAV' };
 const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
-const bars = (rows, total) => rows.map(([k, v]) =>
-  `<div class="row"><b title="${esc(k)}">${esc(k)}</b><div class="trk"><div class="fill" style="width:${total ? v * 100 / total : 0}%"></div></div><span class="n">${v}</span></div>`).join('');
+let dn = null; try { dn = new Intl.DisplayNames(['ru'], { type: 'region' }) } catch (e) {}
+const flag = c => /^[A-Z]{2}$/.test(c) ? String.fromCodePoint(...[...c].map(x => 127397 + x.charCodeAt(0))) + ' ' : '';
+function label(key, k) {
+  if (k === 'other') return 'Прочие';
+  if (key === 'by_country') return /^[A-Z]{2}$/.test(k) ? flag(k) + ((dn && dn.of(k)) || k) : (k === '??' ? 'Не определена' : k);
+  return (NAMES[key] && NAMES[key][k]) || k;
+}
+const COL = ['var(--c0)', 'var(--c1)', 'var(--c2)', 'var(--c3)', 'var(--c4)', 'var(--c5)'];
+const pct = (v, total) => { const p = total ? v * 100 / total : 0; return p < 10 && p > 0 ? p.toFixed(1) : String(Math.round(p)) };
+function donut(rows, total) {
+  let acc = 0, stops = [];
+  rows.forEach(([k, v], i) => { const c = k === 'Прочие' ? 'var(--trk)' : COL[i % COL.length], from = acc * 100 / total; acc += v;
+    stops.push(`${c} ${from}% ${acc * 100 / total}%`); });
+  const lg = rows.map(([k, v], i) => `<div><i style="background:${k === 'Прочие' ? 'var(--mut)' : COL[i % COL.length]}"></i><span title="${esc(k)}">${esc(k)}</span><em>${v} · ${pct(v, total)}%</em></div>`).join('');
+  return `<div class="dn"><div class="ring" style="background:conic-gradient(${stops.join(',')})"><b>${rows.length > 1 ? rows.length : pct(rows[0][1], total) + '%'}</b></div><div class="lg">${lg}</div></div>`;
+}
+function gauges(rows, total) {
+  return `<div class="gauges">` + rows.map(([k, v]) => {
+    const p = total ? v * 100 / total : 0;
+    return `<div class="g"><div class="ring" style="background:conic-gradient(var(--c0),var(--c1) ${p}%,var(--trk) ${p}%)"><b>${Math.round(p)}%</b></div>${esc(k)}</div>`;
+  }).join('') + `</div>`;
+}
+const sum = g => Object.values(g || {}).reduce((a, b) => a + b, 0);
 fetch(URL, { cache: 'no-cache' }).then(r => r.json()).then(s => {
-  document.getElementById('total').textContent = 'Уникальных плат: ' + s.total;
-  document.getElementById('upd').textContent = 'Обновлено: ' + new Date().toLocaleString('ru');
+  const top = (g) => { const e = Object.entries(g || {}).filter(([k]) => k !== 'other').sort((a, b) => b[1] - a[1])[0]; return e ? e[0] : '—' };
+  document.getElementById('tiles').innerHTML =
+    `<div class="tile"><div class="v">${s.total}</div><div class="l">Уникальных плат за 7 суток</div></div>` +
+    `<div class="tile"><div class="v">${s.usage && s.total ? Math.round(s.usage.pcm * 100 / s.total) : 0}%</div><div class="l">пользуются проигрывателем PCM</div></div>` +
+    `<div class="tile"><div class="v">${s.usage && s.total ? Math.round(s.usage.vfd * 100 / s.total) : 0}%</div><div class="l">пользуются виртуальным дисководом</div></div>` +
+    `<div class="tile"><div class="v">${Object.keys(s.by_country || {}).filter(k => k !== 'other' && k !== '??').length || '—'}</div><div class="l">стран с заметным числом плат</div></div>`;
   let h = '';
   for (const [key, title] of TITLES) {
     const g = s[key]; if (!g) continue;
-    const rows = Object.entries(g).sort((a, b) => b[1] - a[1]);
-    if (rows.length) h += `<div class="card"><h2>${title}</h2>${bars(rows, s.total)}</div>`;
+    const rows = Object.entries(g).sort((a, b) => (a[0] === 'other') - (b[0] === 'other') || b[1] - a[1]).map(([k, v]) => [label(key, k), v]);
+    if (rows.length) h += `<div class="card"><h2>${title}</h2>${donut(rows, s.total)}</div>`;
   }
   const u = Object.entries(s.usage || {}).map(([k, v]) => [USAGE[k] || k, v]);
-  if (u.length) h += `<div class="card"><h2>Включено или использовалось</h2>${bars(u, s.total)}</div>`;
+  if (u.length) h += `<div class="card wide"><h2>Включено или использовалось</h2>${gauges(u, s.total)}</div>`;
   document.getElementById('grid').innerHTML = h;
-}).catch(() => { document.getElementById('total').textContent = 'данные недоступны'; });
+  document.getElementById('foot').textContent = 'Обновлено: ' + new Date().toLocaleString('ru') + '. «Прочие»: значения, которые встретились меньше чем у 5 плат, объединены, чтобы по таблице нельзя было узнать конкретную плату.';
+}).catch(() => { document.getElementById('foot').textContent = 'Данные недоступны.'; });
 </script>
 </body>
 </html>
