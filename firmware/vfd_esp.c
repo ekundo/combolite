@@ -18,7 +18,8 @@
  * 20 мкс тишины — это конец записи сектора. Какой сектор писали, говорит
  * время подъёма WGATE (IO8) от индекса: ближайшее начало поля данных
  * (mfm_data_at). Разобранное с верной CRC ложится в образ и в поток.
- * Форматирование (Write Track) не разбирается: образ размечают на ПК.
+ * Форматирование (Write Track): геометрия образа одна, поэтому первое поле данных (FORMAT.COM набивает дорожку
+ * одним байтом) кладётся во все пять секторов дорожки (take_format).
  *
  * НЕ ЗАПУСКАЛОСЬ НА ПЛАТЕ: смещение индекса относительно потока (глубина
  * очереди DMA) и полярность импульсов на живой ПЛИС — сверить первым делом. */
@@ -57,7 +58,11 @@ static const char *TAG = "vfd";
 
 #define CYL_MAX   83
 #define TRACK     (MFM_SECTORS * MFM_SECLEN)
-#define WR_SYMS   8192                      /* символов RMT на сектор: ~6000 импульсов */
+#define RX_SYMS   1024                      /* буфер приёма RMT: два узла DMA по 512 символов. Драйвер берёт не больше 2*4092 байт
+                                             * (mem_block_symbols = 64 -> 2 узла), прежние 32 КБ rmt_receive отклонял, а arm_rx
+                                             * не смотрел на ответ: запись через дисковод не принималась вовсе */
+#define WR_SYMS   9000                      /* принято одной записью: сектор — 6000 импульсов, весь из FF — 8330 */
+#define WR_TRACK  12000                     /* импульсов выше этого — Write Track (дорожка 20000 и больше), не сектор */
 
 static FILE *img;
 /* img закрывает и открывает заново vfd_start/vfd_stop из задачи HTTP или vchan (смена настроек), пока vfd_task читает
@@ -67,6 +72,7 @@ static char  img_path[96];
 static void (*wr_hook)(void);              /* после записи сектора в файл: винт забывает открытые файлы (hdd_esp.c) */
 static int   img_ro;
 static volatile int cyl, cur_cyl = -1, cur_side = -1;
+static volatile int inval;                  /* образ изменился под тем же положением головки: собрать на границе оборота */
 static uint8_t *buf[2];                     /* поток I2S: текущий и запасной */
 static int      cur;
 /* Дорожка образа и разбор записи — из кучи при первом vfd_start, а не
@@ -79,7 +85,11 @@ static uint16_t *gaps;                      /* WR_SYMS * 2 промежутка 
 static uint8_t  *wdata;                     /* сектор записи, MFM_SECLEN */
 static i2s_chan_handle_t tx;
 static rmt_channel_handle_t rx;
-static rmt_symbol_word_t *syms;
+static rmt_symbol_word_t *syms;             /* буфер приёма RMT (внутренняя память, DMA) */
+static rmt_symbol_word_t *wacc;             /* PSRAM: сюда ISR копирует блоки по мере приёма (на WR_SYMS символов) */
+static rmt_symbol_word_t *wsyms;            /* PSRAM: копия принятого для разбора; приём перезаряжается до разбора, следующий сектор не теряется */
+struct wr_ev { uint32_t n, total; };        /* принято в wacc, всего символов записи (сверх WR_SYMS не копируется) */
+static volatile uint32_t wacc_n, wtotal;
 static QueueHandle_t wr_q;
 static volatile int64_t index_us, wgate_us;
 static volatile uint32_t sent;              /* байт потока отдано DMA в этом обороте */
@@ -117,7 +127,7 @@ static bool IRAM_ATTR on_sent(i2s_chan_handle_t h, i2s_event_data_t *e, void *ct
         sent -= MFM_BYTES;
         index_us = esp_timer_get_time();
         gpio_set_level(PIN_INDEX, 1);
-        esp_timer_start_once(idx_off, 1000);
+        esp_timer_start_once(idx_off, 2000);
     }
     return false;
 }
@@ -134,18 +144,31 @@ static void IRAM_ATTR on_wgate(void *arg) { (void)arg; wgate_us = esp_timer_get_
 
 /* -------------------------------------------------------------- запись */
 
+/* Частичный приём (en_partial_rx): блок DMA отдаётся, как только заполнен, последний — по 20 мкс тишины (конец записи).
+ * Копируем каждый блок в wacc; запись любой длины (Write Track — целый оборот) укладывается в одно событие. */
 static bool IRAM_ATTR on_recv(rmt_channel_handle_t ch, const rmt_rx_done_event_data_t *e, void *ctx)
 {
     BaseType_t woke = pdFALSE;
     (void)ch; (void)ctx;
-    xQueueSendFromISR(wr_q, &e->num_symbols, &woke);
+    if (wacc && wacc_n < WR_SYMS) {
+        uint32_t room = WR_SYMS - wacc_n, c = e->num_symbols < room ? (uint32_t)e->num_symbols : room;
+        memcpy(wacc + wacc_n, e->received_symbols, c * sizeof *wacc);
+        wacc_n += c;
+    }
+    wtotal += (uint32_t)e->num_symbols;
+    if (e->flags.is_last) {
+        struct wr_ev ev = { wacc_n, wtotal };
+        wacc_n = 0; wtotal = 0;
+        xQueueSendFromISR(wr_q, &ev, &woke);
+    }
     return woke == pdTRUE;
 }
 
 static void arm_rx(void)
 {
-    rmt_receive_config_t rc = { .signal_range_min_ns = 300, .signal_range_max_ns = 20000 };
-    rmt_receive(rx, syms, WR_SYMS * sizeof *syms, &rc);
+    rmt_receive_config_t rc = { .signal_range_min_ns = 300, .signal_range_max_ns = 20000, .flags.en_partial_rx = 1 };
+    esp_err_t e = rmt_receive(rx, syms, RX_SYMS * sizeof *syms, &rc);
+    if (e != ESP_OK) ESP_LOGE(TAG, "rmt_receive: %s", esp_err_to_name(e));
 }
 
 /* Импульсы -> промежутки между передними фронтами (импульс — единица), мкс. */
@@ -157,8 +180,8 @@ static int to_gaps(size_t n, uint16_t *g)
 
     for (i = 0; i < n && k < WR_SYMS * 2; i++)
         for (h = 0; h < 2; h++) {
-            int lvl = h ? syms[i].level1 : syms[i].level0;
-            uint32_t dur = h ? syms[i].duration1 : syms[i].duration0;
+            int lvl = h ? wsyms[i].level1 : wsyms[i].level0;
+            uint32_t dur = h ? wsyms[i].duration1 : wsyms[i].duration0;
             if (!dur) continue;
             if (lvl) {                          /* передний фронт */
                 if (started) g[k++] = (uint16_t)(acc > 0xFFFF ? 0xFFFF : acc);
@@ -170,59 +193,137 @@ static int to_gaps(size_t n, uint16_t *g)
     return k;
 }
 
-static void take_write(size_t n)
+/* Сектора дорожки cur_cyl/cur_side в образ: first — номер первого (1..5), count штук подряд из data (count*1024 байт). */
+static int store_sectors(int first, const uint8_t *data, int count)
+{
+    int ok = 0;
+    xSemaphoreTake(img_mx, portMAX_DELAY);
+    if (img_ro || !img) {
+        xSemaphoreGive(img_mx);
+        ESP_LOGW(TAG, "write to a read-only image dropped");
+        return 0;
+    }
+    if (fseek(img, (long)((cur_cyl * 2 + cur_side) * TRACK + (first - 1) * MFM_SECLEN), SEEK_SET) == 0 &&
+        fwrite(data, 1, (size_t)count * MFM_SECLEN, img) == (size_t)count * MFM_SECLEN) {
+        fflush(img);
+        ok = 1;
+    }
+    xSemaphoreGive(img_mx);
+    if (ok) {
+        inval = 1;                              /* поток — собрать заново, головка на месте */
+        if (wr_hook) wr_hook();
+    } else {
+        ESP_LOGE(TAG, "card write failed");
+    }
+    return ok;
+}
+
+/* Write Track (форматирование). Поток целой дорожки (80 x 4E, ID и данные пяти секторов, F5..F7 уже раскрыты ВГ93)
+ * по длине в образ не уложить, да и геометрия у образа одна: 5 x 1024. FORMAT.COM для Вектора набивает все сектора
+ * одним байтом (E5), поэтому первое поле данных — весь результат: его копию кладём во все пять секторов дорожки.
+ * Прежде форматирование не меняло образ: RMT на таком потоке переполнялся. Не разобралось поле — образ не трогаем
+ * (чужая разметка: другой размер сектора, другое число секторов). */
+static void take_format(uint32_t n)
+{
+    int k, s, rc;
+    if (cur_cyl < 0) return;
+    k = to_gaps(n, gaps);
+    rc = mfm_decode_data(gaps, k, wdata);
+    if (rc != 0) { ESP_LOGW(TAG, "format on %d/%d: first data field not decoded (%d), image untouched", cur_cyl, cur_side, rc); return; }
+    for (s = 0; s < MFM_SECTORS; s++) memcpy(track + s * MFM_SECLEN, wdata, MFM_SECLEN);
+    if (store_sectors(1, track, MFM_SECTORS))
+        ESP_LOGI(TAG, "format %d/%d: 5 sectors filled with %02X", cur_cyl, cur_side, wdata[0]);
+}
+
+static void take_write(const struct wr_ev *ev)
 {
     uint8_t *data = wdata;
     int64_t pos = (wgate_us - index_us) % 200000;
     int s, best = 1, rc, k;
     int64_t bd = 1 << 30;
 
+    if (ev->total >= WR_TRACK) { take_format(ev->n); return; }
+    if (pos < 0) pos += 200000;
     for (s = 1; s <= MFM_SECTORS; s++) {        /* строб — за 16 байт до A1 */
         int64_t d = pos - ((int64_t)mfm_data_at(s) - 16 * 32);
         if (d < 0) d = -d;
         if (d < bd) { bd = d; best = s; }
     }
-    k = to_gaps(n, gaps);
+    k = to_gaps(ev->n, gaps);
     rc = mfm_decode_data(gaps, k, data);
     if (rc != 0) { ESP_LOGW(TAG, "write on %d/%d not decoded (%d, %d pulses)", cur_cyl, cur_side, rc, k); return; }
-    xSemaphoreTake(img_mx, portMAX_DELAY);
-    if (img_ro || !img) {
-        xSemaphoreGive(img_mx);
-        ESP_LOGW(TAG, "write to a read-only image dropped");
-        return;
-    }
-    if (fseek(img, (long)((cur_cyl * 2 + cur_side) * TRACK + (best - 1) * MFM_SECLEN), SEEK_SET) == 0 &&
-        fwrite(data, 1, MFM_SECLEN, img) == MFM_SECLEN) {
-        fflush(img);
-        xSemaphoreGive(img_mx);
-        cur_cyl = -1;                           /* поток — собрать заново */
-        if (wr_hook) wr_hook();
-        ESP_LOGI(TAG, "sector %d/%d/%d written", cyl, cur_side, best);
-    } else {
-        xSemaphoreGive(img_mx);
-        ESP_LOGE(TAG, "card write failed");
-    }
+    if (store_sectors(best, data, 1)) ESP_LOGI(TAG, "sector %d/%d/%d written", cur_cyl, cur_side, best);
 }
 
 /* -------------------------------------------------------------- задача */
+
+/* ПОТОК И ГОЛОВКА. Привод с живой головкой не отдаёт данные старой дорожки после шага: пока головка едет и
+ * успокаивается, на выходе нет ни меток, ни импульсов. Драйверы с собственным разбором (B-ICE.COM) на этом держатся:
+ * после Seek они читают поле адреса (Read Address), по номеру дорожки в нём узнают, где головка, и если он не тот,
+ * шагают ещё раз от этого номера. Старая задача смотрела на cyl и сторону раз за оборот и успевала 200 мс отдавать
+ * ПРЕЖНЮЮ дорожку: Read Address возвращал чужой номер, драйвер добавлял шаги, головка уходила за дорожку 80
+ * (стенд tools/vfd_stale_sim.py: seek 4 -> 18 не сходится никогда). Теперь поток режется кусками по CHUNK байт и после каждого
+ * сверяется с головкой; при движении недописанное бросается, DMA идёт нулями (auto_clear), дорожку собирают, когда
+ * шаги кончились (STEP_QUIET_MS без новых), и поток стартует заново с импульсом индекса. */
+#define CHUNK          1250                 /* 10 мс потока (байт потока — 8 отсчётов по 1 мкс): шаг заметен не позже */
+#define STEP_QUIET_MS  15                   /* шаг ВГ93 — 6..30 мс: столько тишины считаем концом движения */
+
+static int head_moved(void) { return cyl != cur_cyl || gpio_get_level(PIN_SIDE) != cur_side; }
+
+/* Запись сектора ВГ93: Vector пишет по сектору за команду, следующий — через 1-2 мс..36 мс. RMT одноразовый, значит
+ * перезаряжать его надо сразу, а разбирать (карта, CRC) по копии, иначе следующий сектор того же оборота пропал бы молча
+ * (раньше запись принималась раз в оборот, после его конца). Принятое сразу попадает в поток: тот же оборот Vector
+ * читает записанное, а не прежние данные (проверка записи, копирование). Образ собирается в запасной буфер и
+ * подменяется на границе куска: оба буфера — одна и та же дорожка, поток не рвётся, кроме паузы на карту. */
+static void service_writes(void)
+{
+    struct wr_ev ev;
+    while (xQueueReceive(wr_q, &ev, 0) == pdTRUE) {
+        if (ev.n > WR_SYMS) ev.n = WR_SYMS;
+        if (wsyms && wacc) memcpy(wsyms, wacc, ev.n * sizeof *wacc);
+        arm_rx();                               /* wacc свободен: следующая запись копится в него, разбор идёт по wsyms */
+        if (wsyms && wacc) take_write(&ev);
+    }
+    if (inval && !head_moved()) {
+        build(cur_cyl, cur_side, buf[cur ^ 1]);
+        cur ^= 1;
+        inval = 0;
+    }
+}
 
 static void vfd_task(void *arg)
 {
     (void)arg;
     for (;;) {
-        size_t n, done;
-        int c = cyl, s = gpio_get_level(PIN_SIDE);
-        if (c != cur_cyl || s != cur_side) {    /* новая дорожка — в запасной буфер */
+        size_t done;
+        size_t off;
+
+        if (head_moved()) {                     /* головка пошла: старый поток уже нулевой, ждём конца шагов */
+            int c, s;
+            for (;;) {
+                c = cyl; s = gpio_get_level(PIN_SIDE);
+                vTaskDelay(pdMS_TO_TICKS(STEP_QUIET_MS));
+                if (c == cyl && s == gpio_get_level(PIN_SIDE)) break;
+            }
             build(c, s, buf[cur ^ 1]);
             cur ^= 1;
             cur_cyl = c; cur_side = s;
+            inval = 0;
+            sent = 0;                           /* оборот считается от начала нового потока */
+            index_us = esp_timer_get_time();
+            gpio_set_level(PIN_INDEX, 1);
+            esp_timer_start_once(idx_off, 2000);
         }
-        i2s_channel_write(tx, buf[cur], MFM_BYTES, &done, portMAX_DELAY);
-        while (xQueueReceive(wr_q, &n, 0) == pdTRUE) { take_write(n); arm_rx(); }
+        for (off = 0; off < MFM_BYTES; off += CHUNK) {
+            size_t len = MFM_BYTES - off < CHUNK ? MFM_BYTES - off : CHUNK;
+            i2s_channel_write(tx, buf[cur] + off, len, &done, portMAX_DELAY);
+            service_writes();                   /* до проверки головки: запись относится к дорожке cur_cyl */
+            if (head_moved()) break;            /* остаток оборота не нужен: DMA доиграет очередь и замолчит */
+        }
     }
 }
 
-void vfd_invalidate(void) { cur_cyl = -1; }
+void vfd_invalidate(void) { inval = 1; }
 void vfd_set_write_hook(void (*cb)(void)) { wr_hook = cb; }
 int vfd_is_path(const char *path)
 {
@@ -238,15 +339,23 @@ int vfd_start(const char *path, int read_only)
 {
     if (!img_mx) img_mx = xSemaphoreCreateMutex();
     if (!img_mx) return -1;
-    if (!buf[0]) buf[0] = heap_caps_malloc(MFM_BYTES, MALLOC_CAP_DMA);
-    if (!buf[1]) buf[1] = heap_caps_malloc(MFM_BYTES, MALLOC_CAP_DMA);
-    if (!syms) syms = heap_caps_malloc(WR_SYMS * sizeof *syms, MALLOC_CAP_DMA);
+    /* Потоки дорожки (по 25 КБ) — в PSRAM: i2s_channel_write копирует их в собственные буферы драйвера, DMA-память от
+     * них не нужна (проверено по i2s_common.c, IDF 5.3.1). Внутренней памяти на плате с открытым WebDAV бывало 29 КБ,
+     * самый большой кусок 7 КБ: с DMA-буферами привод не монтировался (19.12.2026). */
+    if (!buf[0]) buf[0] = heap_caps_malloc_prefer(MFM_BYTES, 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_8BIT);
+    if (!buf[1]) buf[1] = heap_caps_malloc_prefer(MFM_BYTES, 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_8BIT);
+    /* Буфер приёма записи — только внутренняя RAM и выравнивание по строке кэша (rmt_rx.c проверяет esp_ptr_internal).
+     * Его нет — привод всё равно монтируется, читает, а записи теряет (ниже: RMT не заводится). */
+    if (!syms) syms = heap_caps_aligned_alloc(64, RX_SYMS * sizeof *syms, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+    if (!syms) ESP_LOGW(TAG, "no internal memory for the write buffer: the drive reads, writes are lost");
+    if (!wsyms) wsyms = heap_caps_malloc_prefer(WR_SYMS * sizeof *wsyms, 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_8BIT);
+    if (!wacc) wacc = heap_caps_malloc_prefer(WR_SYMS * sizeof *wacc, 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_8BIT);
     if (!track) track = malloc(TRACK);
     if (!gaps) gaps = heap_caps_malloc_prefer(WR_SYMS * 2 * sizeof *gaps, 2,
                                               MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_8BIT);
     if (!wdata) wdata = heap_caps_malloc_prefer(MFM_SECLEN, 2,
                                                 MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_8BIT);
-    if (!buf[0] || !buf[1] || !syms || !track || !gaps || !wdata) {
+    if (!buf[0] || !buf[1] || !track || !gaps || !wdata) {
         ESP_LOGE(TAG, "no memory for the track buffers");
         return -1;
     }
@@ -278,7 +387,7 @@ int vfd_start(const char *path, int read_only)
         gpio_config_t st = { .pin_bit_mask = (1ULL << PIN_STEP) | (1ULL << PIN_WGATE),
                              .mode = GPIO_MODE_INPUT, .intr_type = GPIO_INTR_POSEDGE };
         gpio_config(&out); gpio_config(&in); gpio_config(&st);
-        gpio_install_isr_service(0);
+        gpio_install_isr_service(ESP_INTR_FLAG_LEVEL2);   /* уровень 2: на 1-м USB-хосту нужна свободная линия (мышь, 19.12.2026) */
         gpio_isr_handler_add(PIN_STEP, on_step, 0);
         gpio_isr_handler_add(PIN_WGATE, on_wgate, 0);
         gpio_set_level(PIN_INDEX, 0);
@@ -299,6 +408,8 @@ int vfd_start(const char *path, int read_only)
                           .dout = PIN_RDATA, .din = I2S_GPIO_UNUSED },
         };
         i2s_event_callbacks_t cb = { .on_sent = on_sent };
+        cc.intr_priority = 2;                   /* не занимать линии уровня 1: USB-хост берёт только их, при смонтированном дисководе мышь не заводилась */
+        cc.auto_clear_after_cb = true;          /* очередь пуста (головка едет, дорожку собирают) — на выходе нули, а не повтор последних кадров */
         cc.dma_desc_num = 6;
         cc.dma_frame_num = 16;                  /* кадр 32 мкс: индекс — с точностью полмиллисекунды */
         if (i2s_new_channel(&cc, &tx, 0) != ESP_OK || i2s_channel_init_std_mode(tx, &sc) != ESP_OK) {
@@ -310,10 +421,10 @@ int vfd_start(const char *path, int read_only)
     {
         rmt_rx_channel_config_t rc = { .gpio_num = PIN_WDATA, .clk_src = RMT_CLK_SRC_DEFAULT,
                                        .resolution_hz = 1000000, .mem_block_symbols = 64,
-                                       .flags.with_dma = 1 };
+                                       .flags.with_dma = 1, .intr_priority = 2 };
         rmt_rx_event_callbacks_t cb = { .on_recv_done = on_recv };
-        wr_q = xQueueCreate(4, sizeof(size_t));
-        if (rmt_new_rx_channel(&rc, &rx) == ESP_OK) {
+        wr_q = xQueueCreate(4, sizeof(struct wr_ev));
+        if (syms && rmt_new_rx_channel(&rc, &rx) == ESP_OK) {
             rmt_rx_register_event_callbacks(rx, &cb, 0);
             rmt_enable(rx);
             arm_rx();

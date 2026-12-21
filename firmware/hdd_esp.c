@@ -29,6 +29,7 @@
 #include "driver/sdmmc_host.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "esp_rom_sys.h"
 #include "esp_wifi.h"
 #include "esp_system.h"
 #include "esp_random.h"
@@ -85,6 +86,7 @@ static char sd_label[12];               /* метка FAT — до 11 знако
 static SemaphoreHandle_t buf_lock;
 /* Ожидание замка с пределом (hangwd.h): виснуть на нём вечно значило бы молчащий
  * сервер до выключения питания (17.12.2026). */
+static volatile int ps_wait;            /* сколько задач ждут замок через ps_lock (передача замка, ниже у ps_lock) */
 static int lock_depth;                  /* сколько раз замок взят держателем; меняет только держатель */
 static void lock(void)   { if (!buf_lock) { buf_lock = xSemaphoreCreateRecursiveMutex(); hangwd_lock_register("buf", buf_lock); }
                            HANGWD_TAKE_R(buf_lock, "buf"); lock_depth++; }
@@ -779,6 +781,10 @@ static void rev5_task(void *arg)
             kd_save_tick();
         }
         unlock();
+        if (ps_wait) {                  /* ждущий берёт замок первым: не дольше 4 мс, на этом ядре отдаём процессор */
+            int w;
+            for (w = 0; ps_wait && w < 4; w++) { esp_rom_delay_us(100); if (ps_wait) vTaskDelay(1); }
+        }
         if (r != 1) vTaskDelay(1);
     }
 }
@@ -909,7 +915,10 @@ static int ps_blocks(const uint32_t *xa, int n, uint8_t *dst)
     return rc < 0 ? -1 : 0;
 }
 
-static void ps_lock(int on) { if (on) lock(); else unlock(); }
+/* Передача замка (19.12.2026). Задача винта держит замок всю команду, а между командами отпускает на мгновение, и ожидающий
+ * (блиттер: курсор, выгрузка) его не успевал взять: при чтении списка дискет блиттер ждал замок 80% времени. ps_wait —
+ * сколько задач ждут через ps_lock; rev5_task после команды не берёт замок снова, пока ждущий его не получил. */
+static void ps_lock(int on) { if (on) { ps_wait++; lock(); ps_wait--; } else unlock(); }
 
 /* Слежение за изменёнными строками снимка (board.c, board_snap_track): пока
  * экран смотрят дельтой (board_screen_delta не дольше 2 с назад), берём карту
@@ -2196,8 +2205,9 @@ int rev5_api(const char *method, const char *path, const char *query, char *out,
         rev5_json(out, outlen);
         return 200;
     }
-    if (!strcmp(path, "/api/rev5/kd/save")) {
-        if (kvaz_flush() != 0) { snprintf(out, (size_t)outlen, "quasi-disk not saved"); return 503; }
+    if (!strcmp(path, "/api/rev5/kd/save")) {       /* ?n=1|2 — только этот диск, без n — оба */
+        int sn = qnum(query, "n", 0);
+        if ((sn ? kvaz_flush_mask(sn & 3) : kvaz_flush()) != 0) { snprintf(out, (size_t)outlen, "quasi-disk not saved"); return 503; }
         rev5_json(out, outlen);
         return 200;
     }

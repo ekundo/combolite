@@ -217,6 +217,14 @@ void board_reapply(void)
 
 void board_reapply_later(void) { reapply_flag = 1; }
 
+/* ВВОД «Вектору», как после настройки (hdd_esp.c): при подставном загрузчике — его загрузка, иначе ВВОД на 50 мс.
+ * После обновления ESP на ходу: программа машины в режиме блиттера осталась без слоя ESP и рисует мусор. */
+void board_reset_machine(void)
+{
+    if (cur.boot != BOOT_ROM && board_loader(LOADER_BOOT) == 0) { keys_cmd_ms = link_ms(); return; }
+    board_keys(KEY_VVOD);
+}
+
 int board_keys(int what)
 {
     if (!(feat & BF_KEYS)) return -1;
@@ -322,6 +330,7 @@ static void wait_machine_frame(void)
 
 int (*board_ps_fn)(const uint32_t *xaddr, int n, uint8_t *dst);
 
+int board_frame_seq(void) { return has_snap ? combo_diag6(1) : -1; }
 int board_snap_present(void) { return has_snap && board_ps_fn; }
 
 /* КАДР ИЗ PSRAM. С начала кадра машины F+1 снимок чётности кадра F (байт 0

@@ -261,6 +261,7 @@ int  board_screen(uint8_t *frame);
 #define SNAP_MAP       0x8000u                    /* карта: строка экрана -> строка памяти */
 extern int (*board_ps_fn)(const uint32_t *xaddr, int n, uint8_t *dst);
 int  board_snap_present(void);
+int  board_frame_seq(void);   /* номер снятого кадра (блок 6, байт 1) или -1, если снимков нет; меняется в начале гашения */
 
 /* ИЗМЕНЁННЫЕ СТРОКИ (doc/NEXT.md 16.3). Рядом с картой ПЛИС пишет отметки
  * (SNAP_FLAGS + y, разряд 0: строку памяти под строкой экрана y снимали
@@ -381,6 +382,8 @@ void board_tick(void);
 /* Попросить залить настройки на ближайшем шаге: после сеанса XVC. Можно
  * звать из другой задачи. */
 void board_reapply_later(void);
+/* ВВОД «Вектору»: загрузчик по настройке (подставной или ПЗУ). После обновления ESP на ходу (main_esp.c). */
+void board_reset_machine(void);
 
 /* Смеситель hdl/mixer.v: громкость по источникам, слой пользователя;
  * команда — C_MIX 0x50. У ПЛИС rev5 он есть всегда: board_has_mix — плата

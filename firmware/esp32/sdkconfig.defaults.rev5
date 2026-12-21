@@ -22,6 +22,8 @@ CONFIG_SPIRAM_MODE_QUAD=y
 # Длинные имена на карте (vector.hdd, kvaz1.edd — влезают и в 8.3, но
 # папки дискет потом — нет).
 CONFIG_FATFS_LFN_HEAP=y
+# Имена на карте в UTF-8: с ANSI_OEM (437) кириллица в music и fdd читалась как «????» (19.12.2026).
+CONFIG_FATFS_API_ENCODING_UTF_8=y
 
 # Метка тома карты — её имя в мордах, как «Macintosh HD» (f_getlabel).
 CONFIG_FATFS_USE_LABEL=y

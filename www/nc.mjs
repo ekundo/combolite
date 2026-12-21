@@ -1,6 +1,6 @@
 /* NC: вторая морда платы, текстовая, в духе Norton Commander.
  *
- * Умеет всё, что проводник (www/index.html), но по-тогдашнему: две панели,
+ * Умеет всё, что Windows-морда (www/win.html), но по-тогдашнему: две панели,
  * F-клавиши, меню по F9, диалоги настроек с [x] и ( ). Действие пишется на диск
  * сразу после подтверждения в диалоге, как в настоящем NC; отложенных правок и
  * отката здесь нет.
@@ -19,7 +19,7 @@ import * as core from '/nc_core.mjs';
 import { Layout, FitError, USER_MAX, LAB_LEN, koi8, dir_stats, split_name } from '/disk.mjs';
 import { safe_label, FddError } from '/fdd.mjs';
 import { zip } from '/zip.mjs';
-import { Mirror } from '/vscreen.mjs';
+import { Mirror, toggle_full } from '/vscreen.mjs';
 import { LANGS, RU as RU_UI, RU_FORMS, ru_plural } from '/i18n.mjs';
 import { NC_RU, NC_FORMS, NC_HELP } from '/nc_i18n.mjs';
 
@@ -463,14 +463,14 @@ const MENUS = () => [
     [t('~V~ector screen'), 'Ctrl-O', screen, () => board && board.features && board.features.video], null,
     [t('Co~m~puter…'), 'F2', machine_menu, () => board && board.present],
     [t('Fl~o~ppy drive…'), '', floppy_job, () => !!rev5], null,
-    [t('Save ~a~rchive .zip'), '', zip_save], [t('~T~iles'), '', go_explorer], [t('~W~indows'), '', () => { location.href = '/win.html' }]] },
+    [t('Save ~a~rchive .zip'), '', zip_save], [t('~W~indows'), '', go_windows]] },
   { title: t('~O~ptions'), items: [
     [t('~C~onfiguration…'), '', config], null,
-    [t('~B~oard…'), '', board_dialog, () => board && board.present],
-    [t('~M~ixer…'), '', mixer_dialog, () => board && board.present && !!board.mix],
-    [t('~S~D card…'), '', card_dialog, () => !!rev5],
-    [t('~W~ebDAV…'), '', dav_dialog, () => !!rev5],
-    [t('~N~etwork…'), '', net_dialog], [t('~D~rive…'), '', drive_dialog],
+    [t('Lo~a~der…'), '', loader_dialog, () => board && board.present && !!(board.features.loader || board.features.kbd_reset)],
+    [t('~D~evices…'), '', devices_menu, () => board && board.present],
+    [t('~N~etwork…'), '', net_dialog],
+    [t('S~o~und…'), '', sound_dialog, () => board && board.present && !!(board.features.ay || board.features.pcm || board.mix)],
+    [t('D~r~ive…'), '', drive_dialog],
     [t('~U~pdate…'), '', update_dialog, () => upd && upd.available], null,
     [t('~L~anguage: %1', LANGS[opt.lang === 'ru' ? 'en' : 'ru']), '', () => { set_opt('lang', opt.lang === 'ru' ? 'en' : 'ru') }]] },
   { title: t('~R~ight'), panel: 1 },
@@ -1840,7 +1840,6 @@ async function machine_menu() {
   const f = board.features;
   const opts = [];
   if (f.keys) opts.push(['vvod', t('ВВОД+БЛК — restart from ROM')], ['sbr', t('СБР+БЛК — restart from RAM')]);
-  if (f.loader) opts.push(['arm', t('Loader: arm')], ['boot', t('Loader: arm and boot')], ['off', t('Loader: disarm')]);
   if (f.video) opts.push(['scr', t('The screen of the Vector')]);
   if (!opts.length) return;
   const k = await pick(t('Computer'), opts, opts[0][0]);
@@ -1850,11 +1849,7 @@ async function machine_menu() {
     if (!await ask(t('Computer'), k === 'vvod' ? t('Restart the Vector from ROM?') : t('Restart the Vector from RAM?'),
                    t('~R~estart'), 'error')) return;
     board = await core.json('/api/board/keys?k=' + k, 'POST');
-    return;
   }
-  board = await core.json('/api/board/loader?k=' + k, 'POST');
-  const ld = board.loader;
-  await msg(t('Loader'), ld.window ? t('window open') : ld.armed ? t('armed') : t('not armed'));
 }
 
 /* Экран «Вектора» — Ctrl-O, как «экран пользователя» в NC. Не в знаках:
@@ -1868,11 +1863,12 @@ async function screen() {
      звук вкл/выкл, любая другая клавиша — назад */
   const m = new Mirror(cv, core.bytes, v => { fps = v; draw() },
                        e => { done(); error(why(e)) });
-  const done = () => { m.stop(); cv.hidden = true; unmodal(w) };
+  const done = () => { m.stop(); cv.hidden = true; if (document.fullscreenElement) document.exitFullscreen(); unmodal(w) };
   const w = {
-    draw(s) { s.fill(0, 0, s.cols, s.rows, ' ', 0); s.put(0, s.rows - 1, pad(' ' + t('The screen of the Vector · %1 frames a second · %2 · any key returns', fps.toFixed(1), snd ? t('S: sound is on') : t('S: sound is off')), s.cols), th().view_bar); s.cursor = null },
+    draw(s) { s.fill(0, 0, s.cols, s.rows, ' ', 0); s.put(0, s.rows - 1, pad(' ' + t('The screen of the Vector · %1 frames a second · %2 · F: full screen · any other key returns', fps.toFixed(1), snd ? t('S: sound is on') : t('S: sound is off')), s.cols), th().view_bar); s.cursor = null },
     key(k) {
       if (hot_eq('s', k)) { snd = !snd; m.set_sound(snd); return true }
+      if (hot_eq('f', k)) { toggle_full(document.documentElement); return true }
       done(); return true;
     },
     mouse(x, y, kind) { if (kind === 'down') this.key(); return true },
@@ -1882,166 +1878,234 @@ async function screen() {
 }
 
 /* ------------------------------------------------------- настройки платы */
-async function board_dialog() {
-  try { board = await core.json('/api/board') } catch (e) { return error(why(e)) }
-  const f = board.features, s = board.settings;
-  const devs = [[1, t('Floppy controller'), 'fdc'], [2, t('Quasi-disk 10h'), ''], [4, t('Quasi-disk 11h'), 'kvaz2'],
-                [8, t('HDD controller'), ''], [16, t('Sound co-processor'), 'ay'], [32, t('Screen mirror'), 'mirror'], [64, t('Blitter (port 3Fh)'), 'video']]
-    .filter(([, , need]) => !need || f[need]);
-  const vals = { fdc_rdy: s.fdc_rdy, fdd_cable: s.fdd_cable || 0, pc: s.fdc_pc & 15, pc44: !!(s.fdc_pc & 16),
-                 vga60: s.vga60, boot: s.boot || 0, autostart: s.autostart !== 0,
-                 copier: s.copier !== 0, mouse_left: !!s.mouse_left };
-  for (const [bit] of devs) vals['d' + bit] = !(s.dev_off & bit);
-  const items = [{ t: 'text', text: t('Devices on the bus:') }];
-  for (const [bit, name] of devs) items.push({ t: 'check', key: 'd' + bit, label: name });
-  if (f.fdc) {
-    items.push({ t: 'sep' });
-    items.push({ t: 'choice', key: 'fdc_rdy', label: t('Floppy ready'), lw: 22,
-                 options: [[0, t('pin 34')], [1, t('by index')], [2, t('always')]] });
-    items.push({ t: 'choice', key: 'fdd_cable', label: t('Floppy cable'), lw: 22,
-                 options: [[0, t('straight, Shugart')], [1, t('PC, with a twist')], [2, t('straight, A:/B: swapped')], [3, t('PC, with a twist, A:/B: swapped')]] });
-    items.push({ t: 'choice', key: 'pc', label: t('Precompensation'), lw: 22,
-                 options: Array.from({ length: 16 }, (_, i) => [i, i ? t('%1 ns', String(i * 62.5)) : t('none')]) });
-    items.push({ t: 'check', key: 'pc44', label: t('only from track 44'), hide: v => !v.pc });
-  }
-  if (f.video || f.copier) items.push({ t: 'sep' });
-  if (f.video) items.push({ t: 'radio', key: 'vga60', label: t('VGA output:'),
-                           options: f.vga54 ? [[1, t('W60: 1440×900, 16:10, 60 Hz')], [2, t('Q60: 1280×1024, 5:4, 60 Hz')], [0, t('Q50: 1280×1024, 5:4, 50 Hz, patched monitor')]]
-                                            : [[1, t('60 Hz')], [0, t('50 Hz (576p)')]] });
-  /* Копировщик (doc/COPY.md): выключенный «Вектору» не виден (разряд 3 порта
-   * 3Eh — ноль), и игра льёт ячейки проигрывателя сама. Проигрыватель у rev5
-   * не выключается. */
-  if (f.copier) items.push({ t: 'check', key: 'copier', label: t('copier to the PCM player (port 3Eh)') });
-  if (f.mouse) items.push({ t: 'check', key: 'mouse_left', label: t('left-handed mouse') });
-  if (f.loader) {
-    items.push({ t: 'sep' });
-    const lo = [[0, t('the computer’s ROM')]];
-    if (s.boot === 1) lo.push([1, t('BOOT26, only at power-on')]);
-    lo.push([f.kbd_reset ? 2 : 1, t('BOOT26 from the board')]);
-    items.push({ t: 'choice', key: 'boot', label: t('Loader'), lw: 22, options: lo });
-  }
-  if (f.kbd_reset) items.push({ t: 'check', key: 'autostart', label: t('start the loaded program') });
-  items.push({ t: 'buttons', buttons: [{ label: t('~S~ave'), value: 'ok', def: true }, { label: t('~C~ancel'), value: null }] });
-  const r = await dialog({ title: t('Board'), w: 58, vals, items });
-  if (r.button !== 'ok') return;
-  const v = r.vals;
-  let dev_off = s.dev_off;
-  for (const [bit] of devs) dev_off = v['d' + bit] ? dev_off & ~bit : dev_off | bit;
-  const q = [`dev_off=${dev_off}`];
-  if (f.fdc) q.push(`fdc_rdy=${v.fdc_rdy}`, `fdd_cable=${v.fdd_cable}`, `fdc_pc=${v.pc | (v.pc && v.pc44 ? 16 : 0)}`);
-  if (f.video) q.push(`vga60=${v.vga60}`);
-  if (f.copier) q.push(`copier=${v.copier ? 1 : 0}`);
-  if (f.mouse) q.push(`mouse_left=${v.mouse_left ? 1 : 0}`);
-  if (f.loader) q.push(`boot=${v.boot}`);
-  if (f.kbd_reset) q.push(`autostart=${v.autostart ? 1 : 0}`);
+/* Страницы настроек идут так же, как в SETUP.COM (sw/setup.asm): Загрузчик, Устройства, Сеть, Звук. «Устройства» —
+ * список групп, как на странице: у каждой свой диалог, и включение устройства стоит в нём первой строкой. */
+const DEV_BIT = { fdc: 1, kd1: 2, kd2: 4, ide: 8, ay: 16, mirror: 32, blit: 64 };
+const SAVE_CANCEL = { t: 'buttons', buttons: [{ label: t('~S~ave'), value: 'ok', def: true }, { label: t('~C~ancel'), value: null }] };
+
+/* Плату читаем заново перед каждым диалогом: машина и другая морда могли её поменять. */
+async function load_state() {
+  try { board = await core.json('/api/board'); if (rev5) rev5 = await core.json('/api/rev5') }
+  catch (e) { await error(why(e)); return false }
+  return true;
+}
+async function put_board(q) {
   try { board = await core.json('/api/board/settings?' + q.join('&'), 'POST') } catch (e) { return error(why(e)) }
 }
+async function put_rev5(q) {
+  try { rev5 = await core.json('/api/rev5?' + q.join('&'), 'POST'); sd_cache.clear() } catch (e) { return error(why(e)) }
+}
+/* Переключатели устройств: bits — какие из DEV_BIT выставлены в диалоге (ключ 'd' + бит). */
+const dev_vals = (s, bits) => Object.fromEntries(bits.map(b => ['d' + b, !(s.dev_off & b)]));
+const dev_off_of = (s, v, bits) => bits.reduce((o, b) => v['d' + b] ? o & ~b : o | b, s.dev_off);
 
-/* ---------------------------------------------- громкость (hdl/mixer.v) */
+/* ------------------------------------------------------------- Загрузчик */
+async function loader_dialog() {
+  if (!await load_state()) return;
+  const f = board.features, s = board.settings;
+  const lo = [[0, t('Built-in ROM')]];
+  if (s.boot === 1) lo.push([1, t('Board ROM')]);
+  lo.push([f.kbd_reset ? 2 : 1, t('Board ROM')]);
+  const items = [];
+  if (f.loader) items.push({ t: 'choice', key: 'boot', label: t('Source'), lw: 26, options: lo });
+  if (f.kbd_reset) items.push({ t: 'check', key: 'autostart', label: t('Autostart after loading') });
+  items.push(SAVE_CANCEL);
+  const r = await dialog({ title: t('Loader'), w: 58, vals: { boot: s.boot || 0, autostart: s.autostart !== 0 }, items });
+  if (r.button !== 'ok') return;
+  const q = [];
+  if (f.loader) q.push(`boot=${r.vals.boot}`);
+  if (f.kbd_reset) q.push(`autostart=${r.vals.autostart ? 1 : 0}`);
+  return put_board(q);
+}
+
+/* ------------------------------------------------------------- Устройства */
+async function devices_menu() {
+  if (!await load_state()) return;
+  const f = board.features;
+  const opts = [];
+  if (f.fdc || rev5) opts.push(['fdd', t('Floppy drive')]);
+  opts.push(['kd', t('Quasi-disks')], ['hdd', t('HDD')]);
+  if (f.video || f.mirror || f.osd) opts.push(['vga', t('VGA output')]);
+  if (f.copier || f.mouse) opts.push(['misc', t('Copier and mouse')]);
+  const k = await pick(t('Devices'), opts, opts[0][0]);
+  if (k === 'fdd') return fdd_dialog();
+  if (k === 'kd') return kd_dialog();
+  if (k === 'hdd') return hdd_dialog();
+  if (k === 'vga') return vga_dialog();
+  if (k === 'misc') return misc_dialog();
+}
+
+async function fdd_dialog() {
+  if (!await load_state()) return;
+  const f = board.features, s = board.settings;
+  const fdd = rev5 ? [['', t('none')], ...rev5.fdd.map(n => [n, n])] : [];
+  const items = [];
+  if (f.fdc) items.push(
+    { t: 'check', key: 'd1', label: t('Floppy (ВГ93)') },
+    { t: 'choice', key: 'cable', label: t('floppy cable'), lw: 26, options: [[0, t('Shugart')], [1, t('PC, twisted')]] },
+    { t: 'choice', key: 'swap', label: t('drive order'), lw: 26, options: [[0, t('Normal')], [1, t('Swapped')]] },
+    { t: 'choice', key: 'fdc_rdy', label: t('floppy ready'), lw: 26, options: [[0, t('Pin 34')], [1, t('Index')], [2, t('Always')]] },
+    { t: 'choice', key: 'pc', label: t('write precompensation (steps)'), lw: 26,
+      options: Array.from({ length: 16 }, (_, i) => [i, String(i)]) },
+    { t: 'check', key: 'pc44', label: t('precompensation from track 44') });
+  if (rev5) items.push({ t: 'sep' },
+    { t: 'choice', key: 'vfd_letter', label: t('virtual'), lw: 26, options: [[0, t('None')], [1, 'A:'], [2, 'B:']] },
+    { t: 'choice', key: 'vfd', label: t('image'), lw: 26, options: fdd, hide: v => !v.vfd_letter });
+  const buttons = [{ label: t('~S~ave'), value: 'ok', def: true }];
+  if (rev5) buttons.push({ label: t('~F~loppy ↔ image'), value: 'job' });
+  buttons.push({ label: t('~C~ancel'), value: null });
+  items.push({ t: 'buttons', buttons });
+  const r = await dialog({ title: t('Floppy drive'), w: 64, items,
+    vals: { ...dev_vals(s, [1]), fdc_rdy: s.fdc_rdy, cable: (s.fdd_cable || 0) & 1, swap: ((s.fdd_cable || 0) >> 1) & 1, pc: s.fdc_pc & 15, pc44: !!(s.fdc_pc & 16),
+            vfd_letter: rev5 ? rev5.vfd_letter : 0, vfd: rev5 ? rev5.vfd : '' } });
+  if (r.button === 'job') return floppy_job();
+  if (r.button !== 'ok') return;
+  const v = r.vals;
+  if (f.fdc) await put_board([`dev_off=${dev_off_of(s, v, [1])}`, `fdc_rdy=${v.fdc_rdy}`, `fdd_cable=${v.cable | (v.swap << 1)}`,
+                              `fdc_pc=${v.pc | (v.pc44 ? 16 : 0)}`]);
+  if (rev5) await put_rev5([`vfd_letter=${v.vfd_letter}`, `vfd=${encodeURIComponent(v.vfd)}`]);
+}
+
+async function kd_dialog() {
+  if (!await load_state()) return;
+  const f = board.features, s = board.settings;
+  const bits = f.kvaz2 ? [2, 4] : [2];
+  const edd = n => [['', t('none')], ...[...new Set([...(n ? [n] : []), ...(rev5 ? rev5.edd : [])])].map(x => [x, x])];
+  const items = [{ t: 'check', key: 'd2', label: t('Quasi-disk 10h') }];
+  if (rev5) items.push({ t: 'choice', key: 'kd1', label: t('image'), lw: 26, options: edd(rev5.kd1) },
+                       { t: 'check', key: 'kd_vvod1', label: t('reset from image on ВВОД+БЛК') },
+                       { t: 'check', key: 'kd_save1', label: t('save to image') });
+  if (f.kvaz2) {
+    items.push({ t: 'sep' }, { t: 'check', key: 'd4', label: t('Quasi-disk 11h') });
+    if (rev5) items.push({ t: 'choice', key: 'kd2', label: t('image'), lw: 26, options: edd(rev5.kd2) },
+                         { t: 'check', key: 'kd_vvod2', label: t('reset from image on ВВОД+БЛК') },
+                         { t: 'check', key: 'kd_save2', label: t('save to image') });
+  }
+  if (f.kdfmt) items.push({ t: 'sep' }, { t: 'check', key: 'kdfmt', label: t('Format quasi-disks C: and D: at power-on') });
+  const buttons = [{ label: t('~S~ave'), value: 'ok', def: true }];
+  if (rev5) buttons.push({ label: t('QD ~1~0h…'), value: 'kd1' }, ...(f.kvaz2 ? [{ label: t('QD 1~1~h…'), value: 'kd2' }] : []));
+  buttons.push({ label: t('~C~ancel'), value: null });
+  items.push({ t: 'buttons', buttons });
+  const r5 = rev5 || {};
+  const r = await dialog({ title: t('Quasi-disks'), w: 64, items,
+    vals: { ...dev_vals(s, bits), kdfmt: !!s.kdfmt, kd1: r5.kd1, kd2: r5.kd2,
+            kd_vvod1: !!(r5.kd_vvod & 1), kd_save1: !!(r5.kd_save & 1), kd_vvod2: !!(r5.kd_vvod & 2), kd_save2: !!(r5.kd_save & 2) } });
+  if (r.button === 'kd1') return kd_save_dialog(1);
+  if (r.button === 'kd2') return kd_save_dialog(2);
+  if (r.button !== 'ok') return;
+  const v = r.vals, q = [`dev_off=${dev_off_of(s, v, bits)}`];
+  if (f.kdfmt) q.push(`kdfmt=${v.kdfmt ? 1 : 0}`);
+  await put_board(q);
+  if (rev5) await put_rev5([`kd1=${encodeURIComponent(v.kd1)}`, ...(f.kvaz2 ? [`kd2=${encodeURIComponent(v.kd2)}`] : []),
+                            `kd_vvod=${(v.kd_vvod1 ? 1 : 0) | (v.kd_vvod2 ? 2 : 0)}`, `kd_save=${(v.kd_save1 ? 1 : 0) | (v.kd_save2 ? 2 : 0)}`]);
+}
+
+async function hdd_dialog() {
+  if (!await load_state()) return;
+  const s = board.settings;
+  const fdd = rev5 ? [['', t('none')], ...rev5.fdd.map(n => [n, n])] : [];
+  const items = [{ t: 'check', key: 'd8', label: t('Hard disk (IDE)') }];
+  if (rev5) items.push(
+    { t: 'row', label: t('source'), lw: 26, value: rev5.hdd === 'file' ? 'vector.hdd' : rev5.hdd === 'folder' ? t('folder fdd, %1 disks', rev5.disks) : t('none') },
+    { t: 'choice', key: 'sys', label: t('system area (.fdd image)'), lw: 26, options: fdd, hide: () => rev5.hdd !== 'folder' });
+  if (rev5 && !rev5.sd) items.unshift({ t: 'text', text: t('no SD card in the board'), attr: th().err.body });
+  const buttons = [{ label: t('~S~ave'), value: 'ok', def: true }];
+  if (rev5) buttons.push({ label: t('Re~s~can fdd'), value: 'rescan' });
+  buttons.push({ label: t('~C~ancel'), value: null });
+  items.push({ t: 'buttons', buttons });
+  const r = await dialog({ title: t('HDD'), w: 64, items, vals: { ...dev_vals(s, [8]), sys: rev5 ? rev5.sys : '' } });
+  if (r.button === 'rescan') {
+    try {
+      rev5 = await core.json('/api/rev5/hdd/rescan', 'POST'); sd_cache.clear();
+      await msg(t('HDD'), t('folder fdd, %1 disks', rev5.disks) + '. ' + t('The Vector sees the new count after a restart.'));
+    } catch (e) { return error(why(e)) }
+    return;
+  }
+  if (r.button !== 'ok') return;
+  await put_board([`dev_off=${dev_off_of(s, r.vals, [8])}`]);
+  if (rev5 && rev5.hdd === 'folder') await put_rev5([`sys=${encodeURIComponent(r.vals.sys)}`]);
+}
+
+async function vga_dialog() {
+  if (!await load_state()) return;
+  const f = board.features, s = board.settings;
+  const bits = [...(f.mirror ? [32] : []), ...(f.video ? [64] : [])];
+  const items = [];
+  if (f.mirror) items.push({ t: 'check', key: 'd32', label: t('VGA output (RAM mirror)') });
+  if (f.video) items.push({ t: 'radio', key: 'vga60', label: t('mode:'),
+    options: f.vga54 ? [[0, t('Q50: 1280x1024, 5:4, 50 Hz')], [1, t('W60: 1440x900, 16:10, 60 Hz')], [2, t('Q60: 1280x1024, 5:4, 60 Hz')]]
+                     : [[1, t('60 Hz')], [0, t('50 Hz (576p)')]] },
+    { t: 'check', key: 'd64', label: t('blitter') });
+  if (f.osd) items.push({ t: 'check', key: 'osd', label: t('status line on the screen') });
+  items.push(SAVE_CANCEL);
+  const r = await dialog({ title: t('VGA output'), w: 62, items, vals: { ...dev_vals(s, bits), vga60: s.vga60, osd: s.osd !== 0 } });
+  if (r.button !== 'ok') return;
+  const v = r.vals, q = [`dev_off=${dev_off_of(s, v, bits)}`];
+  if (f.video) q.push(`vga60=${v.vga60}`);
+  if (f.osd) q.push(`osd=${v.osd ? 1 : 0}`);
+  return put_board(q);
+}
+
+async function misc_dialog() {
+  if (!await load_state()) return;
+  const f = board.features, s = board.settings;
+  const items = [];
+  /* Копировщик (doc/COPY.md): выключенный «Вектору» не виден (разряд 3 порта
+   * 3Eh — ноль), и игра льёт ячейки проигрывателя сама. */
+  if (f.copier) items.push({ t: 'check', key: 'copier', label: t('Copier (port 3Eh)') });
+  if (f.mouse) items.push({ t: 'check', key: 'mouse_left', label: t('left-handed') });
+  items.push(SAVE_CANCEL);
+  const r = await dialog({ title: t('Copier and mouse'), w: 62, items, vals: { copier: s.copier !== 0, mouse_left: !!s.mouse_left } });
+  if (r.button !== 'ok') return;
+  const q = [];
+  if (f.copier) q.push(`copier=${r.vals.copier ? 1 : 0}`);
+  if (f.mouse) q.push(`mouse_left=${r.vals.mouse_left ? 1 : 0}`);
+  return put_board(q);
+}
+
+/* ------------------------------------------------------------------ Звук */
 /* Слой пользователя: 15 — полная, ступень 3 дБ, 0 — тишина. Программа на
  * «Векторе» приглушает поверх него своим слоем (порт 3Dh), до сброса машины.
  * Набор источников у rev5 — как у rev4 (hdl/mixer.v). */
-async function mixer_dialog() {
-  try { board = await core.json('/api/board') } catch (e) { return error(why(e)) }
-  const m = board.mix;
-  if (!m) return;
-  const lv = Array.from({ length: 16 }, (_, i) => 15 - i)
-    .map(n => [n, n === 15 ? t('full') : n === 0 ? t('muted') : t('%1 dB', '−' + 3 * (15 - n))]);
-  const src = [['v0', t('Sound co-processor, channel A')], ['v1', t('Sound co-processor, channel B')],
-               ['v2', t('Sound co-processor, channel C')], ['v3', t('Timer')], ['v4', t('Speaker bit (PC0)')],
-               ['v5', t('PCM player')]];
-  const vals = {};
-  for (let i = 0; i < 6; i++) vals['v' + i] = m[i];
-  const items = [{ t: 'text', text: t('At full volume every source plays at the same level.') }];
-  for (const [key, label] of src) items.push({ t: 'choice', key, label, lw: 30, options: lv });
-  items.push({ t: 'buttons', buttons: [{ label: t('~S~ave'), value: 'ok', def: true }, { label: t('~C~ancel'), value: null }] });
-  const r = await dialog({ title: t('Mixer'), w: 58, vals, items });
+async function sound_dialog() {
+  if (!await load_state()) return;
+  const f = board.features, s = board.settings, m = board.mix;
+  const lv = Array.from({ length: 16 }, (_, i) => [15 - i, String(15 - i)]);
+  const vol = (i, label) => m ? [{ t: 'choice', key: 'v' + i, label, lw: 26, options: lv }] : [];
+  const items = [];
+  if (f.ay) items.push({ t: 'check', key: 'd16', label: t('AY') });
+  items.push(...vol(0, t('channel A')), ...vol(1, t('channel B')), ...vol(2, t('channel C')));
+  if (f.vi53) items.push({ t: 'check', key: 'vi53', label: t('Timer') });
+  items.push(...vol(3, t('volume')), ...vol(4, t('Speaker (PC0)')));
+  if (f.pcm) items.push({ t: 'check', key: 'pcm', label: t('PCM') });
+  items.push(...vol(5, t('left')), ...vol(6, t('right')), SAVE_CANCEL);
+  const vals = { ...dev_vals(s, [16]), pcm: s.pcm !== 0, vi53: s.vi53 !== false && s.vi53 !== 0 };
+  if (m) for (let i = 0; i < 7; i++) vals['v' + i] = m[i];
+  const r = await dialog({ title: t('Sound'), w: 62, vals, items });
   if (r.button !== 'ok') return;
-  const v = r.vals;
-  const q = [0, 1, 2, 3, 4].map(i => `v${i}=${v['v' + i]}`);
-  q.push(`v5=${v.v5}`, `v6=${v.v5}`);                 // PCM — оба канала одной ручкой
-  try { board = await core.json('/api/board/settings?' + q.join('&'), 'POST') } catch (e) { return error(why(e)) }
+  const v = r.vals, q = [];
+  if (f.ay) q.push(`dev_off=${dev_off_of(s, v, [16])}`);
+  if (f.pcm) q.push(`pcm=${v.pcm ? 1 : 0}`);
+  if (f.vi53) q.push(`vi53=${v.vi53 ? 1 : 0}`);
+  if (m) for (let i = 0; i < 7; i++) q.push(`v${i}=${v['v' + i]}`);
+  return put_board(q);
 }
 
-/* -------------------------------------------------------------- SD-карта */
-async function card_dialog() {
-  try { rev5 = await core.json('/api/rev5') } catch (e) { return error(why(e)) }
-  const r5 = rev5;
-  const enc = encodeURIComponent;
-  const fdd = [['', t('none')], ...r5.fdd.map(n => [n, n])];
-  const edd = n => [['', t('none')], ...[...new Set([...(n ? [n] : []), ...r5.edd])].map(x => [x, x])];
-  const items = [
-    { t: 'row', label: t('HDD'), lw: 22, value: r5.hdd === 'file' ? 'vector.hdd' : r5.hdd === 'folder' ? t('folder fdd, %1 disks', r5.disks) : t('none') },
-    { t: 'choice', key: 'sys', label: t('System tracks from'), lw: 22, options: fdd, hide: () => r5.hdd !== 'folder' },
-    { t: 'sep' },
-    { t: 'choice', key: 'kd1', label: t('Quasi-disk 10h'), lw: 22, options: edd(r5.kd1) },
-    { t: 'choice', key: 'kd2', label: t('Quasi-disk 11h'), lw: 22, options: edd(r5.kd2) },
-    { t: 'check', key: 'kd_vvod1', label: t('quasi-disk 10h: reset from the image on ВВОД+БЛК') },
-    { t: 'check', key: 'kd_save1', label: t('quasi-disk 10h: save to the image') },
-    { t: 'check', key: 'kd_vvod2', label: t('quasi-disk 11h: reset from the image on ВВОД+БЛК') },
-    { t: 'check', key: 'kd_save2', label: t('quasi-disk 11h: save to the image') },
-    { t: 'sep' },
-    { t: 'radio', key: 'vfd_letter', label: t('Virtual floppy drive stands in for:'), options: [[0, t('off')], [1, 'A:'], [2, 'B:']] },
-    { t: 'choice', key: 'vfd', label: t('Its image'), lw: 22, options: fdd, hide: v => !v.vfd_letter },
-    { t: 'buttons', buttons: [{ label: t('~S~ave'), value: 'ok', def: true }, { label: t('Re~s~can fdd'), value: 'rescan' },
-                              { label: t('Save ~Q~D'), value: 'kd' }, { label: t('~C~ancel'), value: null }] },
-  ];
-  if (!r5.sd) items.unshift({ t: 'text', text: t('no SD card in the board'), attr: th().err.body });
-  const r = await dialog({ title: t('SD card'), w: 72, items,
-    vals: { sys: r5.sys, kd1: r5.kd1, kd2: r5.kd2, kd_vvod1: !!(r5.kd_vvod & 1), kd_save1: !!(r5.kd_save & 1), kd_vvod2: !!(r5.kd_vvod & 2), kd_save2: !!(r5.kd_save & 2), vfd_letter: r5.vfd_letter, vfd: r5.vfd } });
-  try {
-    if (r.button === 'ok') {
-      const v = r.vals;
-      rev5 = await core.json(`/api/rev5?sys=${enc(v.sys)}&kd1=${enc(v.kd1)}&kd2=${enc(v.kd2)}&kd_vvod=${(v.kd_vvod1 ? 1 : 0) | (v.kd_vvod2 ? 2 : 0)}` +
-                             `&kd_save=${(v.kd_save1 ? 1 : 0) | (v.kd_save2 ? 2 : 0)}&vfd_letter=${v.vfd_letter}&vfd=${enc(v.vfd)}`, 'POST');
-    } else if (r.button === 'rescan') {
-      rev5 = await core.json('/api/rev5/hdd/rescan', 'POST');
-      await msg(t('SD card'), t('folder fdd, %1 disks', rev5.disks) + '. ' + t('The Vector sees the new count after a restart.'));
-    } else if (r.button === 'kd') return kd_save_dialog();
-  } catch (e) { return error(why(e)) }
-  sd_cache.clear();
-}
-
-async function kd_save_dialog() {
-  const r = await dialog({ title: t('Save the quasi-disk'), w: 52, vals: { n: 1, name: '' },
+async function kd_save_dialog(n) {
+  const r = await dialog({ title: t('Save quasi-disk %1', n === 1 ? '10h' : '11h'), w: 52, vals: { name: '' },
     items: [{ t: 'text', text: t('Changes go back to their images by themselves when enabled; here — now, or into a new image.') },
-            { t: 'radio', key: 'n', label: t('Quasi-disk:'), options: [[1, '10h'], [2, '11h']] },
             { t: 'input', key: 'name', label: t('New image:'), width: 24 },
             { t: 'buttons', buttons: [{ label: t('~N~ow'), value: 'now', def: true }, { label: t('Save ~a~s'), value: 'as' }, { label: t('~C~ancel'), value: null }] }] });
   try {
-    if (r.button === 'now') { rev5 = await core.json('/api/rev5/kd/save', 'POST'); await msg(t('Save the quasi-disk'), t('saved')) }
+    if (r.button === 'now') { rev5 = await core.json('/api/rev5/kd/save?n=' + n, 'POST'); await msg(t('Save quasi-disk %1', n === 1 ? '10h' : '11h'), t('saved')) }
     if (r.button === 'as') {
       let nm = r.vals.name.trim();
       if (!nm) return;
       if (!/\.edd$/i.test(nm)) nm += '.edd';
-      rev5 = await core.json(`/api/rev5/kd/saveas?n=${r.vals.n}&name=${encodeURIComponent(nm)}`, 'POST');
-      await msg(t('Save the quasi-disk'), t('saved as %1', nm));
+      rev5 = await core.json(`/api/rev5/kd/saveas?n=${n}&name=${encodeURIComponent(nm)}`, 'POST');
+      await msg(t('Save quasi-disk %1', n === 1 ? '10h' : '11h'), t('saved as %1', nm));
     }
   } catch (e) { return error(why(e)) }
-}
-
-async function dav_dialog() {
-  try { rev5 = await core.json('/api/rev5') } catch (e) { return error(why(e)) }
-  const r = await dialog({ title: t('WebDAV'), w: 56, vals: { on: !!rev5.dav_on, u: rev5.dav_user || '', p: '' },
-    items: [{ t: 'text', text: t('The card as a network folder: Finder, Explorer, davfs2; only with its own name and password.') },
-            { t: 'check', key: 'on', label: t('open the card over WebDAV'), disabled: !rev5.dav_ready && !rev5.dav_on },
-            { t: 'input', key: 'u', label: t('User:    '), width: 24 },
-            { t: 'input', key: 'p', label: t('Password:'), width: 24, password: true },
-            { t: 'text', text: t('Basic over plain HTTP: the password travels in the clear, keep the board on your own network') },
-            { t: 'text', text: rev5.dav_ready || rev5.dav_on ? t('address: %1', location.origin + '/dav/') : t('set a name and password first') },
-            { t: 'buttons', buttons: [{ label: t('~S~ave'), value: 'ok', def: true }, { label: t('~C~ancel'), value: null }] }] });
-  if (r.button !== 'ok') return;
-  const enc = encodeURIComponent;
-  try {
-    if (r.vals.p) {
-      if (!r.vals.u) return error(t('WebDAV needs both a user name and a password'));
-      rev5 = await core.json(`/api/rev5?dav_user=${enc(r.vals.u)}&dav_pass=${enc(r.vals.p)}`, 'POST');
-      const raw = r.vals.u + ':' + r.vals.p;
-      try { sessionStorage.setItem('nc.dav', btoa(String.fromCharCode(...core.utf8(raw)))) } catch {}
-    }
-    if (!!r.vals.on !== !!rev5.dav_on) rev5 = await core.json(`/api/rev5?dav_on=${r.vals.on ? 1 : 0}`, 'POST');
-  } catch (e) { return error(why(e)) }
-  sd_cache.clear();
 }
 
 /* Образ на карте: что с ним сделать. */
@@ -2121,13 +2185,34 @@ async function job_watch() {
 /* ---------------------------------------------------- сеть, привод, обновление */
 async function net_dialog() {
   const i = disk.info || {};
-  const r = await dialog({ title: t('Network'), w: 56,
-    items: [{ t: 'row', label: t('Signal'), value: i.rssi ? t('%1 dBm', i.rssi) : '—' },
-            { t: 'row', label: t('Firmware'), value: `${i.version || '?'} (${i.firmware || '?'})` },
-            { t: 'text', text: t('The scan takes a couple of seconds and holds the board.') },
-            { t: 'buttons', buttons: [{ label: t('The ~a~ir'), value: 'air', def: true }, { label: t('The ~l~og'), value: 'log' },
-                                      { label: t('~F~orget'), value: 'forget' }, { label: t('~C~lose'), value: null }] }] });
+  if (rev5) try { rev5 = await core.json('/api/rev5') } catch (e) { return error(why(e)) }
+  const items = [{ t: 'row', label: t('Signal'), value: i.rssi ? t('%1 dBm', i.rssi) : '—' },
+                 { t: 'row', label: t('Firmware'), value: `${i.version || '?'} (${i.firmware || '?'})` },
+                 { t: 'text', text: t('The scan takes a couple of seconds and holds the board.') }];
+  if (rev5) items.push({ t: 'sep' },
+    { t: 'text', text: t('The card as a network folder: Finder, Explorer, davfs2; only with its own name and password.') },
+    { t: 'check', key: 'on', label: t('open the card over WebDAV'), disabled: !rev5.dav_ready && !rev5.dav_on },
+    { t: 'input', key: 'u', label: t('User:    '), width: 24 },
+    { t: 'input', key: 'p', label: t('Password:'), width: 24, password: true },
+    { t: 'text', text: t('Basic over plain HTTP: the password travels in the clear, keep the board on your own network') },
+    { t: 'text', text: rev5.dav_ready || rev5.dav_on ? t('address: %1', location.origin + '/dav/') : t('set a name and password first') });
+  items.push({ t: 'buttons', buttons: [...(rev5 ? [{ label: t('~S~ave'), value: 'ok', def: true }] : []),
+                                        { label: t('The ~a~ir'), value: 'air', def: !rev5 }, { label: t('The ~l~og'), value: 'log' },
+                                        { label: t('~F~orget'), value: 'forget' }, { label: t('~C~lose'), value: null }] });
+  const r = await dialog({ title: t('Network'), w: 64, items,
+    vals: rev5 ? { on: !!rev5.dav_on, u: rev5.dav_user || '', p: '' } : {} });
   try {
+    if (r.button === 'ok') {
+      const enc = encodeURIComponent;
+      if (r.vals.p) {
+        if (!r.vals.u) return error(t('WebDAV needs both a user name and a password'));
+        rev5 = await core.json(`/api/rev5?dav_user=${enc(r.vals.u)}&dav_pass=${enc(r.vals.p)}`, 'POST');
+        const raw = r.vals.u + ':' + r.vals.p;
+        try { sessionStorage.setItem('nc.dav', btoa(String.fromCharCode(...core.utf8(raw)))) } catch {}
+      }
+      if (!!r.vals.on !== !!rev5.dav_on) rev5 = await core.json(`/api/rev5?dav_on=${r.vals.on ? 1 : 0}`, 'POST');
+      sd_cache.clear();
+    }
     if (r.button === 'air' || r.button === 'log') {
       const text = await busy(t('Network'), async set => { set(t('asking the board…')); return (await core.api(r.button === 'air' ? '/api/wifi' : '/api/log')).text() });
       modal(new Viewer(r.button === 'air' ? t('The air') : t('The log'), core.utf8(text)));
@@ -2154,10 +2239,10 @@ async function drive_dialog() {
 }
 
 async function update_dialog() {
-  if (!upd || !upd.available) return msg(t('Update'), t('nothing new in the release'));
+  if (!upd || !upd.available) return msg(t('Update'), t('Nothing new in the release'));
   const i = disk.info || {};
-  const items = [{ t: 'row', label: t('published'), value: upd.version },
-                 { t: 'row', label: t('running now'), value: i.version || '—' },
+  const items = [{ t: 'row', label: t('Published'), value: upd.version },
+                 { t: 'row', label: t('Running now'), value: i.version || '—' },
                  { t: 'row', label: t('slot'), value: i.firmware || '—' }];
   if (upd.fpga) items.push({ t: 'row', label: t('FPGA'), value: t('will be reflashed') });
   items.push({ t: 'text', text: t('The board downloads it itself and checks the signature. The old firmware stays in the spare slot: if the new one does not start, the board comes back to it by itself.') });
@@ -2184,8 +2269,8 @@ function set_opt(k, v) {
 }
 
 /* Морды платы: какая откроется по её адресу, решает плата (/api/ui). */
-const UIS = () => [[0, t('Tiles')], [1, 'Norton Commander'], [2, 'Windows']];
-const UI_PAGE = ['/index.html', '/nc.html', '/win.html'];
+const UIS = () => [[1, 'Norton Commander'], [2, 'Windows']];
+const UI_PAGE = ['/win.html', '/nc.html', '/win.html'];
 
 async function config() {
   const ui0 = disk.info && disk.info.ui !== undefined ? disk.info.ui : 1;
@@ -2207,7 +2292,7 @@ async function config() {
   if (r.vals.ui !== ui0) {
     try { await core.json('/api/ui?n=' + r.vals.ui, 'POST'); disk.info.ui = r.vals.ui }
     catch (e) { return error(why(e)) }
-    if (r.vals.ui !== 1 && await ask(t('Configuration'), t('The default UI is now %1. Go there now?', UIS()[r.vals.ui][1]), t('~Y~es')))
+    if (r.vals.ui !== 1 && await ask(t('Configuration'), t('The default UI is now %1. Go there now?', UIS().find(u => u[0] === r.vals.ui)[1]), t('~Y~es')))
       location.href = UI_PAGE[r.vals.ui];
   }
 }
@@ -2224,12 +2309,10 @@ function help() {
 
 /* ------------------------------------------------------------- выход */
 async function quit() {
-  const k = await msg(t('Norton Commander'), t('Leave NC for:'), [t('~T~iles'), t('~W~indows'), t('~C~ancel')]);
-  if (k === 0) go_explorer();
-  else if (k === 1) location.href = '/win.html';
+  if (await ask(t('Norton Commander'), t('Leave NC for Windows?'), t('~Y~es'))) go_windows();
 }
-/* Плитки — своей страницей: «/» отдаёт морду по умолчанию, а ею может быть сам NC. */
-function go_explorer() { location.href = '/index.html' }
+/* Windows — своей страницей: «/» отдаёт морду по умолчанию, а ею может быть сам NC. */
+function go_windows() { location.href = '/win.html' }
 
 /* ---------------------------------------------------- командная строка */
 async function run_cmd() {
@@ -2259,7 +2342,7 @@ async function run_cmd() {
     if (c === 'rescan' || c === 'reread') return reread();
     if (c === 'help') return help();
     if (c === 'cls') return;
-    if (c === 'exit' || c === 'explorer') return go_explorer();
+    if (c === 'exit' || c === 'windows') return go_windows();
     if (c === 'ver') return msg('ComboLite', `NC · ${(disk.info && disk.info.version) || '?'}`);
     await msg(t('Error'), t('Bad command or file name'), null, 'error');
   } catch (e) { return error(why(e)) }
@@ -2348,14 +2431,14 @@ async function login_dialog(why_) {
       items: [{ t: 'text', text: t('The board secret — printed to its console on first start. Needed once: the session key is derived from it and lives until this tab is closed.') },
               ...(why_ ? [{ t: 'text', text: why_, attr: th().err.body }] : []),
               { t: 'input', key: 's', label: t('Secret:'), width: 40, password: true, max: 64 },
-              { t: 'buttons', buttons: [{ label: t('~S~ign in'), value: 'ok', def: true }, { label: t('~T~iles'), value: 'exp' }] }] };
+              { t: 'buttons', buttons: [{ label: t('~S~ign in'), value: 'ok', def: true }, { label: t('~W~indows'), value: 'win' }] }] };
     const r = await new Promise(res => {
       const d = new Dialog(th(), { pick, ...dlg_spec }, v => { unmodal(d); res(v) });
       login_dlg = d; pw.value = '';
       modal(d);
     });
     login_dlg = null; pw.value = ''; login_form.hidden = true;
-    if (r.button === 'exp') return go_explorer();
+    if (r.button === 'win') return go_windows();
     if (r.button !== 'ok') continue;
     try { await core.login(r.vals.s.trim()); return } catch (e) { why_ = e.message }
   }

@@ -173,6 +173,11 @@ int ataf_rescan(void)
 
 void ataf_forget(void)
 {
+#ifdef ESP_PLATFORM
+    /* Без SD-карты ataf_open не вызывали, замка ещё нет: падение на старте платы без карты
+     * (20.12.2026), assert в xQueueTakeMutexRecursive. Забывать нечего. */
+    if (!mtx) return;
+#endif
     LOCK();
     if (fold) hfold_forget();
     else if (img) fflush(img);

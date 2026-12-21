@@ -58,7 +58,19 @@ static volatile uint16_t kd_blocks;
 
 static uint8_t blk[COMBO_SECTOR];
 
-static void plock(int on) { if (board_ps_lock) board_ps_lock(on); }
+static uint32_t st_wait_max, st_wait_sum;
+static void plock(int on)
+{
+    if (!board_ps_lock) return;
+    if (on) {
+        int64_t t0 = esp_timer_get_time();
+        uint32_t w;
+        board_ps_lock(1);
+        w = (uint32_t)(esp_timer_get_time() - t0);
+        st_wait_sum += w;
+        if (w > st_wait_max) st_wait_max = w;
+    } else board_ps_lock(0);
+}
 
 /* ------------------------------------------------------------ колбэки ядра */
 /* PSRAM у модуля N8R2 — 2 МБ на всех (морда, дисковод, проигрыватель).
@@ -94,6 +106,7 @@ static uint32_t page_xa(int page)
     return page == BLIT_PAGE_VRAM ? 0x80000u : (uint32_t)page << 16;
 }
 
+static uint32_t cur_run, cur_kd, cur_sync, cur_rows, cur_delay;      /* части текущего шага, мкс */
 static unsigned kd_read_fail, kd_read_retry;   /* блок КД не пришёл: дважды подряд; пришёл со второй попытки */
 
 static void kd_read(void *u, int page, uint16_t addr, uint16_t len, uint8_t *buf)
@@ -239,13 +252,22 @@ static void upload(int k, const uint8_t map[32], uint8_t chg[32])
         if (busy) combo_block_wait();
         combo_xaddr(layer_xa(k, r));
         combo_block_write_n(b);
+        cur_rows += 2;
         b ^= 1; busy = 1;
         if (++run == 8) { combo_block_wait(); plock(0); busy = 0; run = 0; }
     }
     if (busy) { combo_block_wait(); plock(0); }
 }
 
+static void sync_page_inner(int k, int all);
 static void sync_page(int k, int all)
+{
+    int64_t t0 = esp_timer_get_time();
+    sync_page_inner(k, all);
+    cur_sync += (uint32_t)(esp_timer_get_time() - t0);
+}
+
+static void sync_page_inner(int k, int all)
 {
     uint8_t map[32], chg[32], rows[256];
     int r, n = 0, old = fpga_page;
@@ -292,6 +314,24 @@ static void session_guard(void)
 }
 
 /* ------------------------------------------------------------ задача */
+/* КУРСОР И РИСОВАНИЕ БЕЗ ДВОЙНОГО БУФЕРА — ТОЛЬКО В НАЧАЛЕ ГАШЕНИЯ (19.12.2026). ПЛИС снимает строки слоя на
+ * строку впереди луча, а отметки ESP делают их грязными; отметки посреди кадра дают разрыв: строки под лучом
+ * берутся в новом положении, над лучом ждут следующего кадра (курсор разорван на два положения). Номер снятого
+ * кадра (snap_seq) меняется, когда луч прошёл строку 255, то есть вся картинка впереди: выгрузка и отметки в этот
+ * момент ложатся в один кадр. Без признака (нет снимков в битстриме) — как раньше, сразу. */
+static uint32_t snap_run, snap_kd, snap_sync, snap_rows, snap_delay;  /* то же у самого долгого шага окна */
+static unsigned st_edges, st_step_slow;
+static uint32_t st_step_max;
+static int frame_edge(void)
+{
+    static int last = -1;
+    int s = board_frame_seq();
+    if (s < 0) return 1;
+    if (s == last) return 0;
+    last = s; st_edges++;
+    return 1;
+}
+
 static void step(void)
 {
     uint8_t b;
@@ -323,12 +363,12 @@ static void step(void)
             guard_until = 0;
             resync = 0;
             sync_page(blit_shown(&ctx), 1);
-            vTaskDelay(pdMS_TO_TICKS(80));      /* ПЛИС пересводит помеченные строки по кадрам: три кадра, и только потом версия */
+            { cur_delay += 80000; plock(0); vTaskDelay(pdMS_TO_TICKS(80)); plock(1); }   /* на паузе замок отдаём: шаг держит его целиком */      /* ПЛИС пересводит помеченные строки по кадрам: три кадра, и только потом версия */
         }
         blit_mbox(&ctx, b);
     }
     session_guard();
-    kd_sync(0);                         /* и без новых команд: кэш не копит старое */
+    { int64_t t0 = esp_timer_get_time(); kd_sync(0); cur_kd += (uint32_t)(esp_timer_get_time() - t0); }   /* и без новых команд: кэш не копит старое */
 
     if (fr) {
         /* ПЛИС ждёт кадр: кольцо — до указателя записи, прочитанного ОДИН
@@ -337,12 +377,18 @@ static void step(void)
          * уже следующему кадру: перечитай указатель порциями, в кадр попал бы
          * чужой SHOW. Один вызов без предела не держит планировщик: задачи
          * той же очерёдности делят ядро по тику. */
+        int64_t t0 = esp_timer_get_time();
         blit_run(&ctx, 0, 0);
-    } else blit_run(&ctx, 64, 0);
+        cur_run += (uint32_t)(esp_timer_get_time() - t0);
+    } else {
+        int64_t t0 = esp_timer_get_time();
+        blit_run(&ctx, 64, 0);
+        cur_run += (uint32_t)(esp_timer_get_time() - t0);
+    }
 
     k = blit_shown(&ctx);
     if (resync) { resync = 0; sync_page(k, 1); }
-    else sync_page(k, 0);                  /* смена страницы или курсор */
+    else if (k != fpga_page || fr || frame_edge()) sync_page(k, 0);   /* смена страницы, кадр или начало гашения */
     if (fr) combo_blit_ctl(1, fpga_page, 1);
 }
 
@@ -358,7 +404,29 @@ static void blit_task(void *arg)
          * двух задач случайна). Теперь от запроса до ответа — 0..2 мс. */
         ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(2));
         if (!board_present() || !board_rev5() || fpga_jtag_busy()) continue;
-        step();
+        {
+            int64_t t0 = esp_timer_get_time();
+            uint32_t d;
+            cur_run = cur_kd = cur_sync = cur_rows = cur_delay = 0;
+            /* Замок буферов — на ВЕСЬ шаг, а не на каждый блок (19.12.2026): при чтении винта подряд (список дискет) замок
+             * достаётся ожидающему только между командами винта, и шаг с пятью-десятью захватами ждал их по команде на каждый:
+             * шаги по 150-280 мс, курсор стоял. Теперь шаг ждёт замок один раз (не дольше команды винта), а винт — шаг. */
+            plock(1);
+            step();
+            plock(0);
+            d = (uint32_t)(esp_timer_get_time() - t0);
+            if (d > st_step_max) {
+                st_step_max = d;
+                snap_run = cur_run; snap_kd = cur_kd; snap_sync = cur_sync; snap_rows = cur_rows; snap_delay = cur_delay;
+            }
+            if (d > 20000) st_step_slow++;
+        }
+        if (n % 5000 == 4999) {
+            ESP_LOGI(TAG, "frame edges in 10 s: %u, step longest %u us, over 20 ms %u, lock wait longest %u us, total %u us", st_edges, (unsigned)st_step_max, st_step_slow, (unsigned)st_wait_max, (unsigned)st_wait_sum);
+            ESP_LOGI(TAG, "longest step: commands %u us, kd_sync %u us, sync/upload %u us (%u rows), delays %u us",
+                     (unsigned)snap_run, (unsigned)snap_kd, (unsigned)snap_sync, (unsigned)snap_rows, (unsigned)snap_delay);
+            st_edges = st_step_slow = 0; st_step_max = 0; st_wait_max = st_wait_sum = 0;
+        }
         if (++n % 500 == 0) combo_blit_ctl(1, fpga_page, 0);   /* признак g: перезаливка ПЛИС его снимает */
     }
 }

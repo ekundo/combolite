@@ -11,6 +11,7 @@
 #include "esp_log.h"
 #include "esp_ota_ops.h"
 #include "esp_system.h"
+#include "esp_attr.h"
 #include "esp_partition.h"
 #include "esp_spiffs.h"
 #include "esp_timer.h"
@@ -247,6 +248,22 @@ void ota_mark_good(void)
     if (!p || esp_ota_get_state_partition(p, &st) != ESP_OK) return;
     if (st != ESP_OTA_IMG_PENDING_VERIFY) return;   /* давно работает */
     esp_ota_mark_app_valid_cancel_rollback();
+}
+
+#define RESET_MARK 0x56454331u          /* «VEC1» */
+static RTC_NOINIT_ATTR uint32_t reset_mark;
+
+void ota_reboot_reset_machine(void)
+{
+    reset_mark = RESET_MARK;
+    ota_reboot();
+}
+
+int ota_take_reset_mark(void)
+{
+    int r = esp_reset_reason() == ESP_RST_SW && reset_mark == RESET_MARK;
+    reset_mark = 0;
+    return r;
 }
 
 void ota_reboot(void)

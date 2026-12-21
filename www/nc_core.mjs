@@ -1,12 +1,10 @@
-/* Работа с платой для второй морды, NC (www/nc.html): подпись, сектора,
+/* Работа с платой для морд NC, Windows и мобильной (www/nc.html, win.html, m.html): подпись, сектора,
  * каталоги, метки, образы, запись. Своего интерфейса тут нет.
  *
- * ЗАЧЕМ ОТДЕЛЬНО ОТ index.html. Две морды независимы (решение владельца
- * 30.10.2026): проводник копит правки и пишет их по кнопке, NC пишет каждое
- * действие сразу после подтверждения, как настоящий Norton Commander. Общая у
- * них только плата, поэтому общее здесь — ровно разговор с ней. Подпись
- * считается так же, как в index.html, fw/auth.c и tools/combo_client.py;
- * расхождение ловит tools/test_nc.mjs сверкой с index.html.
+ * Морды независимы друг от друга: общая у них только плата, поэтому общее здесь
+ * — ровно разговор с ней. Подпись считается так же, как в fw/auth.c и
+ * tools/combo_client.py; расхождение ловит tools/test_nc.mjs. (Плитки с
+ * собственным копиром подписи, www/index.html, убраны 19.12.2026.)
  *
  * ЗАПИСЬ. Каждое действие — отдельный заход: окно записи берётся перед первым
  * сектором и отдаётся после сброса (/api/flush). Перед записью каталог дискеты
@@ -23,7 +21,7 @@ import * as hf from './hdd_fold.mjs';
 
 /* ---------------------------------------------------------------- подпись
  * SHA-256 и HMAC своими руками: crypto.subtle браузер даёт только по https или
- * на localhost, а плата отвечает по голому HTTP. Довод подробно — в index.html. */
+ * на localhost, а плата отвечает по голому HTTP. */
 const K256 = new Uint32Array([
   0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
   0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
@@ -93,7 +91,7 @@ export const tohex = u => Array.from(u, b => b.toString(16).padStart(2, '0')).jo
 const unhex = s => new Uint8Array(s.match(/../g).map(b => parseInt(b, 16)));
 const EMPTY_HASH = tohex(sha256(new Uint8Array(0)));
 
-/* Те же ключи sessionStorage, что у index.html: вошёл в одной морде — и
+/* Одни и те же ключи sessionStorage у всех морд: вошёл в одной — и
  * переход по ссылке на другую в той же вкладке входа не просит. */
 const sess = {
   get key()   { const v = sessionStorage.getItem('combo.key'); return v ? unhex(v) : null },
@@ -130,7 +128,7 @@ function signed(method, path, body) {
 
 /* Сбрасывать вход только по отказу ПРО НЫНЕШНЮЮ сессию: запоздавшие ответы
  * от платы, перезагрузившейся после обновления, приходят с 401 уже после
- * нового входа (подробно — в index.html, drop_login). */
+ * нового входа (drop_login). */
 export const drop_login = (status, was, now) =>
   (status === 401 || status === 429) && was === now;
 
@@ -437,8 +435,8 @@ export async function swap_floppies(a, b, on_step) {
 export const board_forget = () => post('/api/forget');
 export const board_post = post;
 
-/* Имя файла с компьютера в восемь и три знака каталога (как suggest_name в
- * index.html). */
+/* Имя файла с компьютера в восемь и три знака каталога (так же, как в
+ * прежней морде «Плитки»). */
 export function host_name(fname) {
   const b = String(fname).replace(/^.*[\\/]/, '');
   const dot = b.lastIndexOf('.');

@@ -420,12 +420,12 @@ static int path_ok(const char *p)
     return i < PATH_MAX_ - 32;
 }
 
-static const char *const UI_PAGE[UI_COUNT] = { "/index.html", "/nc.html", "/win.html" };
+static const char *const UI_PAGE[UI_COUNT] = { "/win.html", "/nc.html", "/win.html" };
 
 static int ui_now(const http_cfg_t *cfg)
 {
-    int ui = cfg->ui_get ? cfg->ui_get() : UI_EXPLORER;
-    return ui >= 0 && ui < UI_COUNT ? ui : UI_EXPLORER;
+    int ui = cfg->ui_get ? cfg->ui_get() : UI_DEFAULT;
+    return ui == UI_NC || ui == UI_WIN ? ui : UI_DEFAULT;
 }
 
 static void serve_file(int s, int keep, const http_cfg_t *cfg, const char *path)
@@ -712,7 +712,7 @@ static void api_setup(int s, int keep, const http_cfg_t *cfg, const char *path,
         /* Морда выбирается тут же, при первой настройке: строкой с номером. */
         {
             char ui[4];
-            if (json_str(body, body_len, "ui", ui, sizeof ui) == 0 && ui[0] >= '0' &&
+            if (json_str(body, body_len, "ui", ui, sizeof ui) == 0 && ui[0] >= '0' + UI_NC &&
                 ui[0] < '0' + UI_COUNT && !ui[1] && cfg->ui_set)
                 cfg->ui_set(ui[0] - '0');
         }
@@ -2114,7 +2114,7 @@ static int dispatch(int fd, int keep, const http_cfg_t *cfg,
         if (say(fd, keep, 202, "Accepted", "application/json",
                 (long)sizeof "{\"rebooting\":true}\n" - 1, 0) == 0)
             wr_all(fd, "{\"rebooting\":true}\n", sizeof "{\"rebooting\":true}\n" - 1);
-        ota_reboot();
+        ota_reboot_reset_machine();
         return -1;
     }
     /* Забыть сеть и перезагрузиться в настройку. Под подписью: у платы,
@@ -2333,8 +2333,8 @@ static int dispatch(int fd, int keep, const http_cfg_t *cfg,
         unsigned long ui = qval(query, "n", UI_COUNT);
         char out[32];
         int n;
-        if (ui >= UI_COUNT || !cfg->ui_set || cfg->ui_set((int)ui) < 0) {
-            fail(fd, keep, 400, "Bad Request", "n is 0, 1 or 2");
+        if (ui < UI_NC || ui >= UI_COUNT || !cfg->ui_set || cfg->ui_set((int)ui) < 0) {
+            fail(fd, keep, 400, "Bad Request", "n is 1 or 2");
             return keep ? 0 : -1;
         }
         n = snprintf(out, sizeof out, "{\"ui\":%lu}\n", ui);

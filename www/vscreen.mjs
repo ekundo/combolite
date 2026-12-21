@@ -268,6 +268,41 @@ export function shot_frame(f) {
   return (a + (((b - a) & 63) >> 1)) & 63;
 }
 
+/* На весь экран. На компьютере и iPad — Fullscreen API на самом холсте. iPhone даёт полный экран только видео, поэтому
+ * холст превращается в видеопоток (captureStream) и разворачивается как видео (webkitEnterFullscreen); звук идёт
+ * своим путём через WebAudio и от этого не зависит. Если не вышло и это, холст растягивается на окно страницы классом
+ * vfull (стиль живёт в страницах морд), выход касанием. */
+export const is_full = el => document.fullscreenElement === el || !!(el && (el.classList.contains('vfull') || el._vfs));
+
+async function video_full(cv) {
+  if (!cv.captureStream || !HTMLVideoElement.prototype.webkitEnterFullscreen) return false;
+  let v = cv._vid;
+  if (!v) {
+    v = cv._vid = document.createElement('video');
+    v.muted = true; v.playsInline = true; v.setAttribute('playsinline', '');
+    v.srcObject = cv.captureStream(30);
+    v.style.cssText = 'position:fixed;width:2px;height:2px;opacity:0;pointer-events:none;left:0;top:0';
+    document.body.appendChild(v);
+    v.addEventListener('webkitendfullscreen', () => { cv._vfs = false; v.pause() });
+  }
+  try { await v.play(); v.webkitEnterFullscreen(); cv._vfs = true; return true } catch { return false }
+}
+
+export async function toggle_full(el) {
+  if (is_full(el)) {
+    el.classList.remove('vfull');
+    if (document.fullscreenElement) await document.exitFullscreen();
+    if (el._vfs && el._vid && el._vid.webkitExitFullscreen) el._vid.webkitExitFullscreen();
+    return false;
+  }
+  const rq = el.requestFullscreen || el.webkitRequestFullscreen;
+  if (rq) { try { await rq.call(el); return true } catch {} }
+  if (el instanceof HTMLCanvasElement && await video_full(el)) return true;
+  el.classList.add('vfull');
+  el.addEventListener('click', () => el.classList.remove('vfull'), { once: true });
+  return true;
+}
+
 export class Mirror {
   /* get(url) -> Uint8Array; on_fps(fps); on_err(e) */
   constructor(cv, get, on_fps, on_err) {

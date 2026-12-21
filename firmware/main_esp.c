@@ -97,6 +97,10 @@ static int rev5_boot(void)
     if (held) kvaz_fill_all();
     hdd_esp_start();
     if (held) loader = board_release() == 1;
+    else if (ota_take_reset_mark()) {           /* обновили прошивку на ходу: машину — в загрузку, слой ESP потерян */
+        board_reset_machine();
+        ESP_LOGI(TAG, "firmware updated, machine reset (VVOD)");
+    }
     ESP_LOGI(TAG, "rev5 start in %u ms%s", (unsigned)(link_ms() - t0),
              !held ? ", machine was running" :
              loader ? ", booting the substitute loader" : ", booting from ROM");

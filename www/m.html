@@ -106,6 +106,9 @@ svg { flex:none }
 /* Настройки: строка «название — переключатель / выбор / кнопка». */
 .opt { display:flex; align-items:center; gap:12px; min-height:52px; padding:8px 14px; position:relative; flex-wrap:wrap }
 .opt + .opt::before { content:""; position:absolute; top:0; left:14px; right:0; height:1px; background:var(--line) }
+/* вложенные строки, как с отступом в SETUP.COM */
+.opt.nest { padding-left:32px }
+.opt.nest .ot { font-size:14px; color:var(--dim) }
 .opt .ot { flex:1; min-width:150px }
 .opt .ot small { display:block; color:var(--dim); font-size:13px }
 .opt .oc { display:flex; gap:8px; flex-wrap:wrap; justify-content:flex-end; align-items:center; max-width:100%; margin-left:auto }
@@ -120,6 +123,9 @@ svg { flex:none }
 .toggle:disabled { opacity:.4 }
 select.tx, input.tx { height:40px; padding:0 10px; border:1px solid var(--line2); border-radius:10px;
   background:var(--card2); outline:0; min-width:0; max-width:100%; font-size:16px }
+select.tx { appearance:none; -webkit-appearance:none; padding-right:30px;
+  background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='8' viewBox='0 0 12 8'%3E%3Cpath d='M1 1.5l5 5 5-5' fill='none' stroke='%23aaa' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  background-repeat:no-repeat; background-position:right 10px center }
 input.tx:focus, select.tx:focus { border-color:var(--acc) }
 .btn { height:40px; padding:0 16px; border-radius:10px; border:0; background:var(--card2); color:var(--acc);
   font-weight:500; white-space:nowrap }
@@ -140,6 +146,7 @@ pre.out { margin:12px; background:var(--card); border-radius:12px; padding:12px;
 /* --------------------------------------------------------------- экран */
 .scr { padding:12px }
 canvas.vscr { display:block; width:100%; aspect-ratio:4/3; image-rendering:pixelated; background:#000; border-radius:8px }
+.vscr:fullscreen, .vscr.vfull { position:fixed; inset:0; width:100vw; height:100vh; z-index:9999; aspect-ratio:auto; object-fit:contain; border-radius:0; background:#000 }
 .keys { display:grid; grid-template-columns:1fr 1fr; gap:8px; margin:12px }
 .keys .btn { height:52px }
 

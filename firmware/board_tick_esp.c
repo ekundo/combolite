@@ -32,6 +32,7 @@
 #include "mouse_tab.h"
 
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
@@ -137,9 +138,22 @@ static void tick_task(void *arg)
     portENTER_CRITICAL(&mlock);
     mtab_reset(&mt);
     portEXIT_CRITICAL(&mlock);
+    int64_t prev = esp_timer_get_time(), rep = prev;
+    uint32_t gap_max = 0, gap_slow = 0, gap_n = 0;
     for (;;) {
         vTaskDelayUntil(&last, pdMS_TO_TICKS(2));
         hangwd_beat(HW_TICK);
+        {   /* Разрывы такта: курсор рывками при обращении к винту (19.12.2026) — видно, кто задерживает. */
+            int64_t now = esp_timer_get_time();
+            uint32_t g = (uint32_t)(now - prev);
+            prev = now; gap_n++;
+            if (g > gap_max) gap_max = g;
+            if (g > 8000) gap_slow++;
+            if (now - rep >= 10000000) {
+                if (gap_slow) ESP_LOGW(TAG, "tick gaps in 10 s: %u ticks, %u over 8 ms, longest %u us", (unsigned)gap_n, (unsigned)gap_slow, (unsigned)gap_max);
+                rep = now; gap_max = gap_slow = gap_n = 0;
+            }
+        }
         if (!board_present() || !board_rev5() || fpga_jtag_busy()) continue;
         tick(++n % 500 == 0);
     }
@@ -147,6 +161,6 @@ static void tick_task(void *arg)
 
 void board_tick_start(void)
 {
-    if (xTaskCreate(tick_task, "btick", 3072, 0, 2, 0) != pdPASS)
+    if (xTaskCreate(tick_task, "btick", 3072, 0, 4, 0) != pdPASS)
         ESP_LOGE(TAG, "tick task not started: no mouse, no volume steps");
 }

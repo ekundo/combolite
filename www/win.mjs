@@ -16,7 +16,7 @@ import htm from 'htm';
 import * as core from '/nc_core.mjs';
 import { Layout, USER_MAX, LAB_LEN, koi8, dir_stats, split_name } from '/disk.mjs';
 import { zip } from '/zip.mjs';
-import { Mirror } from '/vscreen.mjs';
+import { Mirror, toggle_full } from '/vscreen.mjs';
 import { LANGS, RU as RU_UI, RU_FORMS, ru_plural } from '/i18n.mjs';
 import { NC_RU, NC_FORMS } from '/nc_i18n.mjs';
 import { WIN_RU, WIN_FORMS } from '/win_i18n.mjs';
@@ -423,7 +423,8 @@ async function put(loc, files, onto) {
     await busy(t('Writing the image'), async set => {
       await core.write_image(n, f.data, (a, b) => set(t('Writing disk %1', num(n)), a / b));
       if (!(disk.labels.get(n) || '').trim()) {
-        const lab = f.name.replace(/\.fdd\b.*$/i, '').trim().slice(0, LAB_LEN);
+        /* имя образа винта-папки: 0001_Games_2.fdd -> «Games 2», как у новой дискеты в fold_insert */
+        const lab = f.name.replace(/\.fdd\b.*$/i, '').replace(/^[0-9A-Fa-f]{4}(?:_|$)/, '').replace(/_/g, ' ').trim().slice(0, LAB_LEN);
         if ([...lab].every(c => koi8(c) !== 0x3F || c === '?')) await core.write_label(n, lab);
       }
     });
@@ -686,7 +687,7 @@ async function props(it) {
     else if (d === 'hdd' || d === 'pc') return drive_props();
     else return;
   }
-  if (it.kind === 'drive') return it.d === 'hdd' ? drive_props() : open_settings('card');
+  if (it.kind === 'drive') return it.d === 'hdd' ? drive_props() : open_settings('dev');
   if (it.kind === 'floppy') return floppy_props(it.n);
   if (it.kind === 'file') return file_props(it);
   if (it.kind === 'area') return alert_(it.name, `${t('User area')} · ${plural(it.files, 'file', 'files')} · ${kb(it.size)}`);
@@ -1161,30 +1162,54 @@ function ScreenView({ close }) {
   }, []);
   const sound = on => { setSnd(on); if (m.current) m.current.set_sound(on) };
   return html`<div class="db"><h2>${t('The screen of the Vector')}</h2>
-      <canvas class="vscr" ref=${cv}></canvas>
+      <canvas class="vscr" ref=${cv} title=${t('double click: full screen')} onDblClick=${() => toggle_full(cv.current)}></canvas>
       <p class="note">${err || t('%1 frames a second', fps.toFixed(1))}</p></div>
     <div class="df"><label class="chk"><input type="checkbox" checked=${snd} onChange=${e => sound(e.target.checked)}/>${t('Sound')}</label>
+      <button class="btn" onClick=${() => toggle_full(cv.current)}>${t('Full screen')}</button>
       <span class="grow"></span>
       <button class="btn pri" onClick=${() => close()}>${t('Close')}</button></div>`;
 }
 const screen = () => dialog(close => html`<${ScreenView} close=${close}/>`, true);
 
+/* Дискета ↔ образ: инструмент, а не параметр, как и экран. Пока работа идёт, состояние спрашивается раз в секунду. */
+function FloppyView({ close }) {
+  const [, force] = useState(0);
+  const call = async (path, method, assign) => {
+    try { assign(await core.json(path, method)) } catch (e) { toast(why(e), 'err') }
+    force(x => x + 1); bump();
+  };
+  useEffect(() => {
+    if (!rev5 || rev5.job.state !== 'run') return;
+    const id = setTimeout(() => call('/api/rev5', 'GET', r => { rev5 = r }), 1000);
+    return () => clearTimeout(id);
+  });
+  return html`<div class="db"><h2>${t('Floppy ↔ image')}</h2>
+      <${CardSec} call=${call} part="job"/></div>
+    <div class="df"><span class="grow"></span><button class="btn pri" onClick=${() => close()}>${t('Close')}</button></div>`;
+}
+const floppy_tool = () => dialog(close => html`<${FloppyView} close=${close}/>`, true);
+
 /* --------------------------------------------------------------- параметры */
-const UI_PAGE = ['/index.html', '/nc.html', '/win.html'];
+const UI_PAGE = ['/win.html', '/nc.html', '/win.html'];
+/* Первые четыре раздела — как страницы SETUP.COM (sw/setup.asm), в том же порядке; дальше то, чего в нём нет. */
 const SECTIONS = () => [
-  ['board', t('Board'), I.gear, () => board && board.present], ['machine', t('Computer'), I.screen, () => board && board.present],
-  ['card', t('SD card'), I.props, () => !!rev5], ['dav', 'WebDAV', I.pc, () => !!rev5],
-  ['net', t('Network'), I.pc], ['drive', t('Drive'), I.props], ['update', t('Update'), I.down],
+  ['boot', t('Loader'), I.gear, () => board && board.present && !!(board.features.loader || board.features.kbd_reset)],
+  ['dev', t('Devices'), I.props, () => board && board.present],
+  ['net', t('Network'), I.pc],
+  ['sound', t('Sound'), I.screen, () => board && board.present && !!(board.features.ay || board.features.pcm || board.mix)],
+  ['drive', t('Drive'), I.props], ['update', t('Update'), I.down],
   ['look', t('Personalization'), I.view],
 ];
-const open_settings = sec => { st.settings = sec || 'look'; st.menu = null; bump() };
+const open_settings = sec => { st.settings = sec || (SECTIONS().find(x => !x[3] || x[3]()) || ['look'])[0]; st.menu = null; bump() };
 
 function Toggle({ on, set, off }) {
   return html`<button class=${'toggle' + (on ? ' on' : '')} disabled=${off} role="switch" aria-checked=${!!on}
     onClick=${() => set(!on)}></button>`;
 }
-const Card = ({ title, sub, children }) => html`<div class="card"><div class="ct">${title}${sub && html`<small>${sub}</small>`}</div>
+const Card = ({ title, sub, children, nest }) => html`<div class=${'card' + (nest ? ' nest' : '')}><div class="ct">${title}${sub && html`<small>${sub}</small>`}</div>
   <div class="cc">${children}</div></div>`;
+/* Один параметр верхнего уровня со всем вложенным: общая плитка, строки разделены линиями. */
+const Blk = ({ children }) => html`<div class="blk">${children}</div>`;
 const Sel = ({ value, opts, set }) => html`<select class="tx" value=${value} onChange=${e => set(e.target.value)}>
   ${opts.map(([v, l]) => html`<option key=${v} value=${v}>${l}</option>`)}</select>`;
 
@@ -1198,11 +1223,11 @@ function Settings() {
     redo(); bump();
   };
   useEffect(() => {
-    if (sec === 'board' || sec === 'machine') call('/api/board', 'GET', r => { board = r });
-    if (sec === 'card' || sec === 'dav') call('/api/rev5', 'GET', r => { rev5 = r });
+    if (sec === 'boot' || sec === 'dev' || sec === 'sound') call('/api/board', 'GET', r => { board = r });
+    if ((sec === 'dev' || sec === 'net') && rev5) call('/api/rev5', 'GET', r => { rev5 = r });
   }, [sec]);
   useEffect(() => {
-    if (sec !== 'card' || !rev5 || rev5.job.state !== 'run') return;
+    if (sec !== 'dev' || !rev5 || rev5.job.state !== 'run') return;
     const id = setTimeout(() => call('/api/rev5', 'GET', r => { rev5 = r }), 1000);
     return () => clearTimeout(id);
   });
@@ -1215,112 +1240,126 @@ function Settings() {
       onClick=${() => { st.settings = k; bump() }}>${ic}${l}</div>`)}</div>
     <div class="sc" key=${sec}><h1>${title}</h1>
       ${err && html`<div class="card"><div class="ct danger-t">${err}</div></div>`}
-      ${sec === 'board' && html`<${BoardSec} call=${call}/>`}
-      ${sec === 'machine' && html`<${MachineSec} call=${call}/>`}
-      ${sec === 'card' && html`<${CardSec} call=${call}/>`}
-      ${sec === 'dav' && html`<${DavSec} call=${call}/>`}
-      ${sec === 'net' && html`<${NetSec}/>`}
+      ${sec === 'boot' && html`<${BootSec} call=${call}/>`}
+      ${sec === 'dev' && html`<${DevSec} call=${call}/>`}
+      ${sec === 'net' && html`<${NetSec}/><${DavSec} call=${call}/>`}
+      ${sec === 'sound' && html`<${SoundSec} call=${call}/>`}
       ${sec === 'drive' && html`<${DriveSec}/>`}
       ${sec === 'update' && html`<${UpdateSec}/>`}
       ${sec === 'look' && html`<${LookSec} redo=${redo}/>`}
     </div></div>`;
 }
 
-function BoardSec({ call }) {
+/* Разделы настроек идут так же, как страницы SETUP.COM (sw/setup.asm): Загрузчик, Устройства, Сеть, Звук.
+ * Включение устройства стоит первой строкой в его группе, а не отдельным списком. */
+const DEVN = { fdc: 1, kd1: 2, kd2: 4, ide: 8, ay: 16, mirror: 32, blit: 64 };
+function DevToggle({ bit, name, s, set }) {
+  return html`<${Card} title=${name}><${Toggle} on=${!(s.dev_off & bit)} set=${() => set('dev_off=' + (s.dev_off ^ bit))}/></${Card}>`;
+}
+
+function BootSec({ call }) {
   if (!board || !board.present) return html`<p class="note">${t('the board has no FPGA answering')}</p>`;
   const f = board.features, s = board.settings;
   const set = q => call('/api/board/settings?' + q, 'POST', r => { board = r });
-  const devs = [[1, t('Floppy controller'), 'fdc'], [2, t('Quasi-disk 10h'), ''], [4, t('Quasi-disk 11h'), 'kvaz2'],
-                [8, t('HDD controller'), ''], [16, t('Sound co-processor'), 'ay'], [32, t('Screen mirror'), 'mirror'], [64, t('Blitter (port 3Fh)'), 'video']].filter(([, , n]) => !n || f[n]);
   return html`
-    <h4>${t('Devices on the bus')}</h4>
-    ${devs.map(([bit, name]) => html`<${Card} key=${bit} title=${name}>
-      <${Toggle} on=${!(s.dev_off & bit)} set=${() => set('dev_off=' + (s.dev_off ^ bit))}/></${Card}>`)}
-    ${f.fdc && html`<h4>${t('Floppy drive')}</h4>
-      <${Card} title=${t('Floppy ready')}><${Sel} value=${s.fdc_rdy} set=${v => set('fdc_rdy=' + v)}
-        opts=${[[0, t('pin 34')], [1, t('by index')], [2, t('always')]]}/></${Card}>
-      <${Card} title=${t('Floppy cable')} sub=${t('PC cable with a twist: Gotek on the middle connector (S1) is A:, the 3.5" drive after the twist (DS0) is B:')}>
-        <${Sel} value=${s.fdd_cable || 0} set=${v => set('fdd_cable=' + v)} opts=${[[0, t('straight, Shugart')], [1, t('PC, with a twist')], [2, t('straight, A:/B: swapped')], [3, t('PC, with a twist, A:/B: swapped')]]}/></${Card}>
-      <${Card} title=${t('Precompensation')}><${Sel} value=${s.fdc_pc & 15} set=${v => set('fdc_pc=' + ((s.fdc_pc & 16) | +v))}
-        opts=${Array.from({ length: 16 }, (_, i) => [i, i ? t('%1 ns', String(i * 62.5)) : t('none')])}/></${Card}>
-      ${(s.fdc_pc & 15) > 0 && html`<${Card} title=${t('only from track 44')}>
-        <${Toggle} on=${!!(s.fdc_pc & 16)} set=${() => set('fdc_pc=' + (s.fdc_pc ^ 16))}/></${Card}>`}`}
-    ${f.video && html`<h4>${t('Picture and sound')}</h4>`}
-    ${f.video && html`<${Card} title=${t('VGA output')}><${Sel} value=${s.vga60} set=${v => set('vga60=' + v)}
-      opts=${f.vga54 ? [[1, t('W60: 1440×900, 16:10, 60 Hz')], [2, t('Q60: 1280×1024, 5:4, 60 Hz')], [0, t('Q50: 1280×1024, 5:4, 50 Hz, patched monitor')]]
-                     : [[1, t('60 Hz')], [0, t('50 Hz (576p)')]]}/></${Card}>`}
-    ${f.mouse && html`<${Card} title=${t('left-handed mouse')} sub=${t('left and right buttons swapped')}>
-      <${Toggle} on=${!!s.mouse_left} set=${() => set('mouse_left=' + (s.mouse_left ? 0 : 1))}/></${Card}>`}
-    ${f.loader && html`<h4>${t('Loader')}</h4>
-      <${Card} title=${t('loader')} sub=${t('BOOT26 from the board: at power-on and after ВВОД, without replacing the ROM')}>
-        <${Sel} value=${s.boot || 0} set=${v => set('boot=' + v)}
-          opts=${[[0, t('the computer’s ROM')], ...(s.boot === 1 ? [[1, t('BOOT26, only at power-on')]] : []), [f.kbd_reset ? 2 : 1, t('BOOT26 from the board')]]}/></${Card}>`}
-    ${f.kbd_reset && html`<${Card} title=${t('start the loaded program')} sub=${t('when the loader blinks РУС/ЛАТ at the end, the board presses СБР itself')}>
+    ${f.loader && html`<${Card} title=${t('Source')} sub=${t('Board ROM: at power-on and after ВВОД, without replacing the computer’s ROM')}>
+      <${Sel} value=${s.boot || 0} set=${v => set('boot=' + v)}
+        opts=${[[0, t('Built-in ROM')], ...(s.boot === 1 ? [[1, t('Board ROM')]] : []), [f.kbd_reset ? 2 : 1, t('Board ROM')]]}/></${Card}>`}
+    ${f.kbd_reset && html`<${Card} title=${t('Autostart after loading')} sub=${t('when the loader blinks РУС/ЛАТ at the end, the board presses СБР itself')}>
       <${Toggle} on=${s.autostart !== 0} set=${() => set('autostart=' + (s.autostart !== 0 ? 0 : 1))}/></${Card}>`}`;
 }
 
-function MachineSec({ call }) {
-  if (!board || !board.present) return null;
-  const f = board.features, ld = board.loader;
-  const key = async k => {
-    if (await confirm({ title: t('Computer'), danger: true, ok: t('Restart'),
-        text: k === 'vvod' ? t('Restart the Vector from ROM?') : t('Restart the Vector from RAM?') }))
-      call('/api/board/keys?k=' + k, 'POST', r => { board = r });
-  };
+function DevSec({ call }) {
+  if (!board || !board.present) return html`<p class="note">${t('the board has no FPGA answering')}</p>`;
+  const f = board.features, s = board.settings;
+  const set = q => call('/api/board/settings?' + q, 'POST', r => { board = r });
+  const dt = (bit, name) => html`<${DevToggle} bit=${bit} name=${name} s=${s} set=${set}/>`;
+  const cab = s.fdd_cable || 0;
+  const steps = Array.from({ length: 16 }, (_, i) => [i, String(i)]);
   return html`
-    ${f.keys && html`<${Card} title=${t('ВВОД+БЛК')} sub=${t('restarts the computer from ROM')}>
-        <button class="btn" onClick=${() => key('vvod')}>${t('ВВОД+БЛК')}</button></${Card}>
-      <${Card} title=${t('СБР+БЛК')} sub=${t('restarts the computer from RAM')}>
-        <button class="btn" onClick=${() => key('sbr')}>${t('СБР+БЛК')}</button></${Card}>`}
-    ${f.loader && html`<${Card} title=${t('boot loader')} sub=${ld.window ? t('window open') : ld.armed ? t('armed') : t('not armed')}>
-      <button class="btn" onClick=${() => call('/api/board/loader?k=arm', 'POST', r => { board = r })}>${t('arm')}</button>
-      <button class="btn" onClick=${() => call('/api/board/loader?k=boot', 'POST', r => { board = r })}>${t('arm and boot')}</button>
-      <button class="btn" onClick=${() => call('/api/board/loader?k=off', 'POST', r => { board = r })}>${t('disarm')}</button></${Card}>`}
-    ${f.video && html`<${Card} title=${t('The screen of the Vector')} sub=${t('the palette is the one of the frame: colour changes under the beam are not shown')}>
-      <button class="btn" onClick=${screen}>${t('Show')}</button></${Card}>`}`;
+    ${rev5 && !rev5.sd && html`<div class="card"><div class="ct danger-t">${t('no SD card in the board')}</div></div>`}
+    ${f.fdc && html`<${Blk}>${dt(DEVN.fdc, t('Floppy (ВГ93)'))}
+      <${Card} nest title=${t('floppy cable')}><${Sel} value=${cab & 1} set=${v => set('fdd_cable=' + ((cab & 2) | +v))}
+        opts=${[[0, t('Shugart')], [1, t('PC, twisted')]]}/></${Card}>
+      <${Card} nest title=${t('drive order')}><${Sel} value=${(cab >> 1) & 1} set=${v => set('fdd_cable=' + ((cab & 1) | (+v << 1)))}
+        opts=${[[0, t('Normal')], [1, t('Swapped')]]}/></${Card}>
+      <${Card} nest title=${t('floppy ready')}><${Sel} value=${s.fdc_rdy} set=${v => set('fdc_rdy=' + v)}
+        opts=${[[0, t('Pin 34')], [1, t('Index')], [2, t('Always')]]}/></${Card}>
+      <${Card} nest title=${t('write precompensation (steps)')}><${Sel} value=${s.fdc_pc & 15} set=${v => set('fdc_pc=' + ((s.fdc_pc & 16) | +v))} opts=${steps}/></${Card}>
+      <${Card} nest title=${t('precompensation from track 44')}>
+        <${Toggle} on=${!!(s.fdc_pc & 16)} set=${() => set('fdc_pc=' + (s.fdc_pc ^ 16))}/></${Card}>
+      ${rev5 && html`<${CardSec} call=${call} part="vfd"/>`}</${Blk}>`}
+    <${Blk}>${dt(DEVN.kd1, t('Quasi-disk 10h'))}${rev5 && html`<${CardSec} call=${call} part="kd1"/>`}</${Blk}>
+    ${(f.kvaz2 || rev5) && html`<${Blk}>${f.kvaz2 && dt(DEVN.kd2, t('Quasi-disk 11h'))}${rev5 && html`<${CardSec} call=${call} part="kd2"/>`}</${Blk}>`}
+    ${f.kdfmt && html`<${Card} title=${t('Format quasi-disks C: and D: at power-on')}>
+        <${Toggle} on=${!!s.kdfmt} set=${() => set('kdfmt=' + (s.kdfmt ? 0 : 1))}/></${Card}>`}
+    <${Blk}>${dt(DEVN.ide, t('Hard disk (IDE)'))}${rev5 && html`<${CardSec} call=${call} part="hdd"/>`}</${Blk}>
+    ${(f.video || f.mirror || f.osd) && html`<${Blk}>
+      ${f.mirror && dt(DEVN.mirror, t('VGA output (RAM mirror)'))}
+      ${f.video && html`<${Card} nest title=${t('mode')}><${Sel} value=${s.vga60} set=${v => set('vga60=' + v)}
+        opts=${f.vga54 ? [[0, t('Q50: 1280x1024, 5:4, 50 Hz')], [1, t('W60: 1440x900, 16:10, 60 Hz')], [2, t('Q60: 1280x1024, 5:4, 60 Hz')]]
+                       : [[1, t('60 Hz')], [0, t('50 Hz (576p)')]]}/></${Card}>`}
+      ${f.video && html`<${Card} nest title=${t('blitter')}><${Toggle} on=${!(s.dev_off & DEVN.blit)} set=${() => set('dev_off=' + (s.dev_off ^ DEVN.blit))}/></${Card}>`}
+      ${f.osd && html`<${Card} nest title=${t('status line on the screen')}><${Toggle} on=${s.osd !== 0} set=${() => set('osd=' + (s.osd !== 0 ? 0 : 1))}/></${Card}>`}</${Blk}>`}
+    ${f.copier && html`<${Card} title=${t('Copier (port 3Eh)')}>
+      <${Toggle} on=${s.copier !== 0} off=${f.pcm && s.pcm === 0} set=${() => set('copier=' + (s.copier !== 0 ? 0 : 1))}/></${Card}>`}
+    ${f.mouse && html`<${Blk}><${Card} title=${t('Mouse')}><span></span></${Card}>
+      <${Card} nest title=${t('left-handed')} sub=${t('left and right buttons swapped')}>
+      <${Toggle} on=${!!s.mouse_left} set=${() => set('mouse_left=' + (s.mouse_left ? 0 : 1))}/></${Card}></${Blk}>`}`;
 }
 
-function CardSec({ call }) {
+/* Звук: порядок строк как на странице «Звук» SETUP.COM. Громкость (hdl/mixer.v): слой пользователя, 15 — полная,
+ * ступень 3 дБ. */
+function SoundSec({ call }) {
+  if (!board || !board.present) return html`<p class="note">${t('the board has no FPGA answering')}</p>`;
+  const f = board.features, s = board.settings, m = board.mix;
+  const set = q => call('/api/board/settings?' + q, 'POST', r => { board = r });
+  const lv = Array.from({ length: 16 }, (_, i) => [15 - i, String(15 - i)]);
+  const vol = (i, name, nest) => m && html`<${Card} nest=${nest} key=${i} title=${name}><${Sel} value=${m[i]} opts=${lv} set=${v => set(`v${i}=${v}`)}/></${Card}>`;
+  return html`<${Blk}>${f.ay && html`<${DevToggle} bit=${DEVN.ay} name=${t('AY')} s=${s} set=${set}/>`}
+    ${vol(0, t('channel A'), 1)}${vol(1, t('channel B'), 1)}${vol(2, t('channel C'), 1)}</${Blk}>
+    <${Blk}>${f.vi53 && html`<${Card} title=${t('Timer')}><${Toggle} on=${s.vi53 !== false && s.vi53 !== 0} set=${() => set('vi53=' + (s.vi53 === false || s.vi53 === 0 ? 1 : 0))}/></${Card}>`}
+    ${vol(3, t('volume'), 1)}</${Blk}>
+    ${vol(4, t('Speaker (PC0)'), 0)}
+    <${Blk}>${f.pcm && html`<${Card} title=${t('PCM')}><${Toggle} on=${s.pcm !== 0} set=${() => set('pcm=' + (s.pcm !== 0 ? 0 : 1))}/></${Card}>`}
+    ${vol(5, t('left'), 1)}${vol(6, t('right'), 1)}</${Blk}>`;
+}
+
+function CardSec({ call, part }) {
   const [drive, setDrive] = useState(0);
   const [fname, setFname] = useState('');
-  const [kdn, setKdn] = useState(1);
-  const [kdname, setKdname] = useState('');
+  const [kdname, setKdname] = useState({ 1: '', 2: '' });
   if (!rev5) return null;
   const r = rev5, enc = encodeURIComponent;
   const set = q => call('/api/rev5?' + q, 'POST', x => { rev5 = x; sd_cache.clear() });
   const fdd = [['', t('none')], ...r.fdd.map(n => [n, n])];
   const edd = v => [['', t('none')], ...[...new Set([...(v ? [v] : []), ...r.edd])].map(n => [n, n])];
   const fn = fname.toLowerCase().endsWith('.fdd') ? fname : fname + '.fdd';
+  const kdrows = n => { const cur = n === 1 ? r.kd1 : r.kd2; return html`
+      <${Card} nest title=${t('image')}><${Sel} value=${cur} opts=${edd(cur)} set=${v => set('kd' + n + '=' + enc(v))}/></${Card}>
+      <${Card} nest title=${t('reset from image on ВВОД+БЛК')} sub=${t('ВВОД+БЛК reloads the quasi-disk from its image; БЛК+СБР leaves it')}>
+        <${Toggle} on=${!!(r.kd_vvod & n)} set=${() => set('kd_vvod=' + (r.kd_vvod ^ n))}/></${Card}>
+      <${Card} nest title=${t('save to image')} sub=${t('what the Vector writes goes back to the image: after 2 s of quiet, at least once a minute')}>
+        <${Toggle} on=${!!(r.kd_save & n)} set=${() => set('kd_save=' + (r.kd_save ^ n))}/></${Card}>
+      <${Card} nest title=${t('save changes now')} sub=${t('writes what the Vector changed to the image right away')}>
+        <button class="btn" onClick=${() => call('/api/rev5/kd/save?n=' + n, 'POST', x => { rev5 = x })}>${t('Save')}</button></${Card}>
+      <${Card} nest title=${t('save as')}>
+        <input class="tx" value=${kdname[n]} size="12" placeholder="name.edd" onInput=${e => setKdname({ ...kdname, [n]: e.target.value })}/>
+        <button class="btn" disabled=${!kdname[n]} onClick=${() => call('/api/rev5/kd/saveas?n=' + n + '&name=' +
+          enc(kdname[n].toLowerCase().endsWith('.edd') ? kdname[n] : kdname[n] + '.edd'), 'POST', x => { rev5 = x })}>${t('Save')}</button></${Card}>`; };
+  if (part === 'kd1') return kdrows(1);
+  if (part === 'kd2') return kdrows(2);
+  if (part === 'hdd') return html`
+    ${r.hdd === 'folder' && html`<${Card} nest title=${t('system area (.fdd image)')} sub=${t('the boot loader reads them at start; takes effect at the next boot')}>
+        <${Sel} value=${r.sys} opts=${fdd} set=${v => set('sys=' + enc(v))}/></${Card}>`}
+    <${Card} nest title=${t('source')}><span>${r.hdd === 'file' ? 'vector.hdd' : r.hdd === 'folder' ? t('folder fdd, %1 disks', r.disks) : t('none')}</span></${Card}>
+    ${r.hdd === 'folder' && html`<${Card} nest title=${t('rescan the folder')} sub=${t('picks up added and removed .fdd files; the Vector sees the new count after a restart')}>
+        <button class="btn" onClick=${() => call('/api/rev5/hdd/rescan', 'POST', x => { rev5 = x })}>${t('Rescan')}</button></${Card}>`}`;
+  if (part === 'vfd') return html`
+    <${Card} nest title=${t('virtual')} sub=${t('the board answers for this drive with an image from the card instead of a real one')}>
+      <${Sel} value=${r.vfd_letter} opts=${[[0, t('None')], [1, 'A:'], [2, 'B:']]} set=${v => set('vfd_letter=' + v)}/></${Card}>
+    ${r.vfd_letter > 0 && html`<${Card} nest title=${t('image')}><${Sel} value=${r.vfd} opts=${fdd} set=${v => set('vfd=' + enc(v))}/></${Card}>`}`;
   return html`
-    ${!r.sd && html`<div class="card"><div class="ct danger-t">${t('no SD card in the board')}</div></div>`}
-    <h4>${t('HDD')}</h4>
-    <${Card} title=${t('source')}><span>${r.hdd === 'file' ? 'vector.hdd' : r.hdd === 'folder' ? t('folder fdd, %1 disks', r.disks) : t('none')}</span></${Card}>
-    ${r.hdd === 'folder' && html`<${Card} title=${t('system tracks from')} sub=${t('the boot loader reads them at start; takes effect at the next boot')}>
-        <${Sel} value=${r.sys} opts=${fdd} set=${v => set('sys=' + enc(v))}/></${Card}>
-      <${Card} title=${t('rescan the folder')} sub=${t('picks up added and removed .fdd files; the Vector sees the new count after a restart')}>
-        <button class="btn" onClick=${() => call('/api/rev5/hdd/rescan', 'POST', x => { rev5 = x })}>${t('Rescan')}</button></${Card}>`}
-    <h4>${t('quasi-disk')}</h4>
-    <${Card} title=${t('port 10h image')}><${Sel} value=${r.kd1} opts=${edd(r.kd1)} set=${v => set('kd1=' + enc(v))}/></${Card}>
-    <${Card} title=${t('port 11h image')}><${Sel} value=${r.kd2} opts=${edd(r.kd2)} set=${v => set('kd2=' + enc(v))}/></${Card}>
-    <${Card} title=${t('quasi-disk 10h: reset from the image on ВВОД+БЛК')} sub=${t('ВВОД+БЛК reloads the quasi-disk from its image; БЛК+СБР leaves it')}>
-      <${Toggle} on=${!!(r.kd_vvod & 1)} set=${() => set('kd_vvod=' + (r.kd_vvod ^ 1))}/></${Card}>
-    <${Card} title=${t('quasi-disk 10h: save to the image')} sub=${t('what the Vector writes goes back to the image: after 2 s of quiet, at least once a minute')}>
-      <${Toggle} on=${!!(r.kd_save & 1)} set=${() => set('kd_save=' + (r.kd_save ^ 1))}/></${Card}>
-    <${Card} title=${t('quasi-disk 11h: reset from the image on ВВОД+БЛК')} sub=${t('ВВОД+БЛК reloads the quasi-disk from its image; БЛК+СБР leaves it')}>
-      <${Toggle} on=${!!(r.kd_vvod & 2)} set=${() => set('kd_vvod=' + (r.kd_vvod ^ 2))}/></${Card}>
-    <${Card} title=${t('quasi-disk 11h: save to the image')} sub=${t('what the Vector writes goes back to the image: after 2 s of quiet, at least once a minute')}>
-      <${Toggle} on=${!!(r.kd_save & 2)} set=${() => set('kd_save=' + (r.kd_save ^ 2))}/></${Card}>
-    <${Card} title=${t('save changes now')}><button class="btn" onClick=${() => call('/api/rev5/kd/save', 'POST', x => { rev5 = x })}>${t('Save')}</button></${Card}>
-    <${Card} title=${t('save as')}>
-      <${Sel} value=${kdn} opts=${[[1, '10h'], [2, '11h']]} set=${v => setKdn(+v)}/>
-      <input class="tx" value=${kdname} size="12" placeholder="name.edd" onInput=${e => setKdname(e.target.value)}/>
-      <button class="btn" disabled=${!kdname} onClick=${() => call('/api/rev5/kd/saveas?n=' + kdn + '&name=' +
-        enc(kdname.toLowerCase().endsWith('.edd') ? kdname : kdname + '.edd'), 'POST', x => { rev5 = x })}>${t('Save')}</button></${Card}>
-    <h4>${t('virtual floppy drive')}</h4>
-    <${Card} title=${t('stands in for')} sub=${t('the board answers for this drive with an image from the card instead of a real one')}>
-      <${Sel} value=${r.vfd_letter} opts=${[[0, t('off')], [1, 'A:'], [2, 'B:']]} set=${v => set('vfd_letter=' + v)}/></${Card}>
-    ${r.vfd_letter > 0 && html`<${Card} title=${t('image')}><${Sel} value=${r.vfd} opts=${fdd} set=${v => set('vfd=' + enc(v))}/></${Card}>`}
-    <h4>${t('floppy in the drive')}</h4>
     <${Card} title=${t('Floppy ↔ image')} sub=${job_line(r.job) || t('Reading makes this image on the card; writing puts it on a floppy formatted for the Vector.')}>
       <${Sel} value=${drive} opts=${[[0, 'A:'], [1, 'B:']]} set=${v => setDrive(+v)}/>
       <input class="tx" list="fdd-names" value=${fname} size="14" placeholder="name.fdd" onInput=${e => setFname(e.target.value)}/>
@@ -1337,18 +1376,18 @@ function DavSec({ call }) {
   if (!rev5) return null;
   const enc = encodeURIComponent;
   return html`
-    <${Card} title=${t('open the card over WebDAV')} sub=${t('the card as a network folder: Finder, Explorer, davfs2; only with its own name and password')}>
+    <${Blk}><${Card} title=${t('WebDAV (card over network)')} sub=${t('the card as a network folder: Finder, Explorer, davfs2; only with its own name and password')}>
       <${Toggle} on=${!!rev5.dav_on} off=${!rev5.dav_ready && !rev5.dav_on}
         set=${() => call('/api/rev5?dav_on=' + (rev5.dav_on ? 0 : 1), 'POST', x => { rev5 = x })}/></${Card}>
-    <${Card} title=${t('user')}><input class="tx" value=${u ?? rev5.dav_user} onInput=${e => setU(e.target.value)}/></${Card}>
-    <${Card} title=${t('password')} sub=${t('Basic over plain HTTP: the password travels in the clear, keep the board on your own network')}>
+    <${Card} nest title=${t('user')}><input class="tx" value=${u ?? rev5.dav_user} onInput=${e => setU(e.target.value)}/></${Card}>
+    <${Card} nest title=${t('password')} sub=${t('Basic over plain HTTP: the password travels in the clear, keep the board on your own network')}>
       <input class="tx" type="password" value=${p} onInput=${e => setP(e.target.value)}/>
       <button class="btn pri" disabled=${!p || !(u ?? rev5.dav_user)} onClick=${() => {
         const user = u ?? rev5.dav_user;
         call(`/api/rev5?dav_user=${enc(user)}&dav_pass=${enc(p)}`, 'POST', x => { rev5 = x });
         try { sessionStorage.setItem('nc.dav', btoa(String.fromCharCode(...core.utf8(user + ':' + p)))) } catch {}
         setP(''); sd_cache.clear();
-      }}>${t('Save')}</button></${Card}>
+      }}>${t('Save')}</button></${Card}></${Blk}>
     ${(rev5.dav_ready || rev5.dav_on) && html`<p class="note">${t('address: %1', location.origin + '/dav/')}</p>`}`;
 }
 
@@ -1364,11 +1403,11 @@ function NetSec() {
     catch (e) { setSaid(why(e)) }
   };
   return html`
-    <${Card} title=${t('Wi-Fi')} sub=${i.rssi ? t('%1 dBm', i.rssi) : '—'}>
+    <${Blk}><${Card} title=${t('Wi-Fi')} sub=${i.rssi ? t('%1 dBm', i.rssi) : '—'}>
       <button class="btn" onClick=${() => ask('/api/wifi')}>${t('the air')}</button>
       <button class="btn" onClick=${() => ask('/api/log')}>${t('the log')}</button></${Card}>
-    <${Card} title=${t('forget the network')} sub=${t('the board leaves this network and raises its own for setup')}>
-      <button class="btn" onClick=${forget}>${t('Forget')}</button></${Card}>
+    <${Card} nest title=${t('forget the network')} sub=${t('the board leaves this network and raises its own for setup')}>
+      <button class="btn" onClick=${forget}>${t('Forget')}</button></${Card}></${Blk}>
     ${said && html`<pre class="out">${said}</pre>`}`;
 }
 
@@ -1376,10 +1415,10 @@ function DriveSec() {
   const i = disk.info || {};
   return html`
     <${Card} title=${t('State')}><span>${t(i.drive || '?')}</span></${Card}>
-    <${Card} title=${t('source')}><span>${i.model || '—'}</span></${Card}>
-    <${Card} title=${t('serial')}><span>${i.serial || '—'}</span></${Card}>
-    <${Card} title=${t('capacity')}><span>${t('%1 sectors', (i.sectors || 0).toLocaleString('en'))}</span></${Card}>
-    <${Card} title=${t('writes')}><span>${i.read_only ? t('refused — the board is read-only') : i.write_window ? t('allowed') : t('allowed — no lock at all')}</span></${Card}>
+    <${Card} title=${t('Source')}><span>${i.model || '—'}</span></${Card}>
+    <${Card} title=${t('Serial number')}><span>${i.serial || '—'}</span></${Card}>
+    <${Card} title=${t('Capacity')}><span>${t('%1 sectors', (i.sectors || 0).toLocaleString('en'))}</span></${Card}>
+    <${Card} title=${t('Writes')}><span>${i.read_only ? t('refused — the board is read-only') : i.write_window ? t('allowed') : t('allowed — no lock at all')}</span></${Card}>
 `;
 }
 
@@ -1398,10 +1437,10 @@ function UpdateSec() {
     } catch (e) { setSay(why(e)) }
   };
   return html`
-    <${Card} title=${t('running now')} sub=${t('slot') + ': ' + (i.firmware || '—')}><span>${i.version || '—'}</span></${Card}>
-    ${upd && upd.available ? html`<${Card} title=${t('published')} sub=${upd.fpga ? t('Flashing the FPGA restarts the computer: save what you are working on.') : ''}>
+    <${Card} title=${t('Running now')} sub=${t('slot') + ': ' + (i.firmware || '—')}><span>${i.version || '—'}</span></${Card}>
+    ${upd && upd.available ? html`<${Card} title=${t('Published')} sub=${upd.fpga ? t('Flashing the FPGA restarts the computer: save what you are working on.') : ''}>
         <span>${upd.version}</span><button class="btn pri" onClick=${install}>${t('Install and restart')}</button></${Card}>`
-      : html`<${Card} title=${t('nothing new in the release')}></${Card}>`}
+      : html`<${Card} title=${t('Nothing new in the release')}></${Card}>`}
     ${say && html`<p class="note">${say}</p>`}`;
 }
 
@@ -1410,7 +1449,7 @@ function LookSec({ redo }) {
   const pick_ui = async n => {
     try { await core.json('/api/ui?n=' + n, 'POST'); disk.info = { ...disk.info, ui: n } } catch (e) { return toast(why(e), 'err') }
     redo();
-    if (n !== 2 && await confirm({ title: t('Interface'), ok: t('Go'), text: t('The default UI is now %1. Go there now?', UIS()[n][1]) }))
+    if (n !== 2 && await confirm({ title: t('Interface'), ok: t('Go'), text: t('The default UI is now %1. Go there now?', UIS().find(u => u[0] === n)[1]) }))
       location.href = UI_PAGE[n];
   };
   return html`
@@ -1423,8 +1462,7 @@ function LookSec({ redo }) {
     <${Card} title=${t('Language')}><${Sel} value=${st.lang} opts=${Object.entries(LANGS)}
       set=${v => { st.lang = v; pref_set('lang', v); bump(); redo() }}/></${Card}>`;
 }
-const UIS = () => [[0, t('Tiles'), t('tiles of disks, changes applied by a button')],
-                   [1, 'Norton Commander', t('two text panels, F keys')], [2, 'Windows', t('like its File Explorer')]];
+const UIS = () => [[1, 'Norton Commander', t('two text panels, F keys')], [2, 'Windows', t('like its File Explorer')]];
 
 /* ------------------------------------------------------------------ окно */
 function Side() {
@@ -1434,10 +1472,10 @@ function Side() {
     onDragLeave=${() => { st.drop = null; bump() }}
     onDrop=${e => drop_on(e, loc)}>${icon}${label}</div>`;
   return html`<nav class=${'side' + (st.side ? ' open' : '')}>
-    ${it({ d: 'pc', p: [] }, I.pc, t('This board'))}
-    ${it({ d: 'hdd', p: [] }, big('drive', 16), t('ComboLite HD'), ' sub')}
-    ${rev5 && it({ d: 'sd', p: [] }, big('sd', 16), sd_name(), ' sub')}
+    ${it({ d: 'hdd', p: [] }, big('drive', 16), t('ComboLite HD'))}
+    ${rev5 && it({ d: 'sd', p: [] }, big('sd', 16), sd_name())}
     <div class="gap"></div>
+    ${rev5 && board && board.features && board.features.fdc && html`<div class="it" onClick=${floppy_tool}>${I.props}${t('Floppy ↔ image')}</div>`}
     ${board && board.features && board.features.video && html`<div class="it" onClick=${screen}>${I.screen}${t('The screen of the Vector')}</div>`}
     <div class="it" onClick=${() => open_settings()}>${I.gear}${t('Settings')}</div>
   </nav>`;
@@ -1445,7 +1483,7 @@ function Side() {
 
 function Address() {
   const { d, p } = st.loc;
-  const parts = [[{ d: 'pc', p: [] }, t('This board')]];
+  const parts = [];
   if (d !== 'pc') parts.push([{ d, p: [] }, loc_name(d, [])]);
   p.forEach((_, i) => parts.push([{ d, p: p.slice(0, i + 1) }, loc_name(d, p.slice(0, i + 1))]));
   return html`<div class="addr">${parts.map(([l, name], i) => html`
@@ -1481,7 +1519,7 @@ function Bar() {
       M(t('Properties'), () => props(one || undefined)), M(t('Select all'), select_all),
       M(t('Select none'), () => { st.sel.clear(); bump() }),
       M(t('Invert selection'), () => { const all = shown_items().map(x => x.key); st.sel = new Set(all.filter(k => !st.sel.has(k))); bump() }), null,
-      M(t('Refresh'), refresh), M(t('Settings'), () => open_settings())])}>${I.more}</button>
+      M(t('Refresh'), refresh), M(t('Settings'), () => open_settings()), M('Norton Commander', () => { location.href = '/nc.html' })])}>${I.more}</button>
   </div>`;
 }
 
@@ -1581,7 +1619,7 @@ function Main() {
         ? t('Sign in with the WebDAV name and password to see and change the files on the card.')
         : t('Turn WebDAV on in Settings to see and change the files. Without it only the images are listed.')}</div></div>
       ${rev5.dav_on && rev5.dav_ready ? html`<button class="btn pri" onClick=${dav_login}>${t('Sign in')}</button>`
-        : html`<button class="btn" onClick=${() => open_settings('dav')}>${t('Settings')}</button>`}</div>
+        : html`<button class="btn" onClick=${() => open_settings('net')}>${t('Settings')}</button>`}</div>
     ${(() => { const its = sorted(list(st.loc)); return html`<table class="det"><tbody>${its.map(it => html`<tr key=${it.key}
       class=${st.sel.has(it.key) ? 'sel' : ''} onClick=${e => click(e, it)} onDblClick=${() => open(it)}>
       <td class="nm">${big(icon_of(it))}<span>${it.name}</span></td><td class="dim">${type_of(it)}</td><td class="dim">${it.attrs || ''}</td></tr>`)}</tbody></table>` })()}`;
@@ -1677,8 +1715,7 @@ function Login() {
       <label class="field"><span>${t('secret')}</span><input class="tx" type="password" ref=${box} autocomplete="current-password"
         placeholder=${t('128-bit hex')} onKeyDown=${e => e.key === 'Enter' && go_()}/></label>
       ${msg && html`<p class="danger-t">${msg}</p>`}</div>
-    <div class="df"><button class="btn" onClick=${() => { location.href = '/index.html' }}>${t('Tiles')}</button>
-      <span class="grow"></span><button class="btn pri" onClick=${go_}>${t('Sign in')}</button></div></div></div>`;
+    <div class="df"><span class="grow"></span><button class="btn pri" onClick=${go_}>${t('Sign in')}</button></div></div></div>`;
 }
 
 function Setup() {

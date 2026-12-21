@@ -1171,8 +1171,8 @@ def main():
         if info.get('sspi') or info.get('jtag'):
             rest = [a_ for a_ in args[1:] if not a_.startswith('--')]
             if '--detect' in args:
-                print('SSPI: IDCODE %s, регистр состояния %s, DONE %s'
-                      % (info['idcode'], info['status'], 'да' if info['done'] else 'НЕТ'))
+                print('%s: IDCODE %s, регистр состояния %s, DONE %s'
+                      % ('JTAG' if info.get('jtag') else 'SSPI', info['idcode'], info['status'], 'да' if info['done'] else 'НЕТ'))
                 return 0
             if not rest:
                 print('нужно: fpga --detect | fpga файл.jed', file=sys.stderr)

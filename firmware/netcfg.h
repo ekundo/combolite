@@ -75,8 +75,8 @@ int netcfg_save(const char *ssid, const char *pass);
  * сборке сеть её оттуда не уведёт. */
 int netcfg_forget(void);
 
-/* Какая морда отдаётся по «/»: UI_EXPLORER, UI_NC, UI_WIN (http.h). Выбирается
- * при первой настройке и меняется из самих морд. Не выбирали — проводник. */
+/* Какая морда отдаётся по «/»: UI_NC или UI_WIN (http.h). Выбирается
+ * при первой настройке и меняется из самих морд. Не выбирали — Windows. */
 int netcfg_ui_get(void);
 int netcfg_ui_set(int ui);
 

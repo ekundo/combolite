@@ -3,6 +3,9 @@
  * раскладчика и состояние привода общие. Полноту сверяет tools/test_nc.mjs.
  * Слова — как у русской Windows 11: «Вырезать», «Свойства», «Параметры». */
 export const WIN_RU = {
+  'Board ROM: at power-on and after ВВОД, without replacing the computer’s ROM': 'ПЗУ платы: при включении и после ВВОД, без замены ПЗУ машины',
+  'mode': 'режим',
+  'WebDAV (card over network)': 'WebDAV (карта по сети)',
   '%1 KB': '%1 КБ', 'User area': 'Область пользователя', 'Folder': 'Папка', 'Program': 'Программа',
   'Text document': 'Текстовый документ', 'BASIC program': 'Программа на Бейсике', 'Assembler source': 'Текст на ассемблере',
   'Quasi-disk image': 'Образ квазидиска', '%1 file': 'Файл «%1»', 'File': 'Файл', 'This board': 'Эта плата',
@@ -40,28 +43,25 @@ export const WIN_RU = {
   'Large icons': 'Крупные значки', 'Details': 'Таблица', 'Refresh': 'Обновить', 'Upload files…': 'Загрузить файлы…',
   'Select all': 'Выделить все', 'Put': 'Скопировать', 'Reading the labels…': 'Чтение меток…',
   'Reading disks: %1 of %2': 'Чтение дисков: %1 из %2', 'Personalization': 'Персонализация', 'Back': 'Назад',
-  'Settings': 'Параметры', 'Devices on the bus': 'Устройства на шине', 'Picture and sound': 'Изображение и звук',
-  'Restart': 'Перезапустить', 'Show': 'Показать', 'system tracks from': 'Системные дорожки из',
+  'Settings': 'Параметры', 'SD card': 'SD-карта', 'Full screen': 'На весь экран', 'double click: full screen': 'двойной щелчок: на весь экран', 'Devices': 'Устройства', 'Mouse': 'Мышь',
+  'status line on the screen': 'строка состояния на экране',  'Format quasi-disks C: and D: at power-on': 'Форматировать квазидиски C: и D: при включении',
   'the boot loader reads them at start; takes effect at the next boot': 'их читает загрузчик при старте; действует со следующего запуска',
-  'rescan the folder': 'Перестроить папку',
+  'rescan the folder': 'перестроить папку',
   'picks up added and removed .fdd files; the Vector sees the new count after a restart':
     'учитывает добавленные и удалённые .fdd; новое число «Вектор» увидит после перезапуска',
-  'Rescan': 'Перестроить', 'quasi-disk': 'Квазидиск', 'port 10h image': 'Образ порта 10h', 'port 11h image': 'Образ порта 11h',
-  'ВВОД+БЛК reloads the quasi-disk from its image; БЛК+СБР leaves it': 'ВВОД+БЛК заливает квазидиск из образа заново; БЛК+СБР его не трогает',
+  'Rescan': 'Перестроить',  'ВВОД+БЛК reloads the quasi-disk from its image; БЛК+СБР leaves it': 'ВВОД+БЛК заливает квазидиск из образа заново; БЛК+СБР его не трогает',
   'what the Vector writes goes back to the image: after 2 s of quiet, at least once a minute':
     'записанное «Вектором» уходит в образ: через 2 с после последней записи, не реже раза в минуту',
-  'save changes now': 'Сохранить изменения сейчас', 'Save': 'Сохранить', 'save as': 'Сохранить как',
-  'virtual floppy drive': 'Виртуальный НГМД', 'stands in for': 'Вместо привода',
+  'save changes now': 'сохранить изменения сейчас', 'writes what the Vector changed to the image right away': 'Сразу пишет в образ то, что изменил «Вектор»', 'Save': 'Сохранить', 'save as': 'сохранить как',
   'the board answers for this drive with an image from the card instead of a real one':
     'плата эмулирует этот привод образом с карты вместо настоящего',
-  'image': 'Образ', 'floppy in the drive': 'Дискета в приводе', 'Floppy ↔ image': 'Дискета ↔ образ',
+  'image': 'образ', 'Floppy ↔ image': 'Дискета ↔ образ',
   'floppy → image': 'дискета → образ', 'image → floppy': 'образ → дискета',
   'the card as a network folder: Finder, Explorer, davfs2; only with its own name and password':
     'карта как сетевая папка: Finder, Проводник, davfs2; только со своим именем и паролем',
-  'user': 'Имя', 'Forget': 'Забыть', 'Install and restart': 'Установить и перезапустить',
+  'user': 'пользователь', 'Forget': 'Забыть', 'Install and restart': 'Установить и перезапустить',
   'Interface': 'Интерфейс', 'Go': 'Перейти', 'Default UI': 'UI по умолчанию',
   'Theme': 'Тема', 'As in the system': 'Как в системе', 'Light': 'Светлая', 'Dark': 'Тёмная', 'Language': 'Язык',
-  'tiles of disks, changes applied by a button': 'плитки дисков, изменения применяются кнопкой',
   'two text panels, F keys': 'две текстовые панели, F-клавиши', 'like its File Explorer': 'как его Проводник',
   'Navigation': 'Навигация', 'New area': 'Новая область', 'New': 'Создать', 'Sort': 'Сортировать', 'Upload': 'Загрузить',
   'See more': 'Подробнее', 'Select none': 'Снять выделение', 'Invert selection': 'Обратить выделение', 'Use': 'Назначение',
