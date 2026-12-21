@@ -1,0 +1,9 @@
+name = "combolite-telemetry"
+main = "worker.js"
+compatibility_date = "2026-12-01"
+
+# Идентификатор подставить после `wrangler kv namespace create STATS`
+# (команда печатает готовый фрагмент с настоящим id).
+[[kv_namespaces]]
+binding = "STATS"
+id = "9f952601a7154a6d8c2c4e4fc154febe"
