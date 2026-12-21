@@ -80,7 +80,7 @@ await check('неизвестные поля не попадают в храни
   assert.ok(!('ssid' in e.meta) && !('ip' in e.meta));
   assert.deepEqual(Object.keys(rec).sort(), ['auto', 'boot', 'cable', 'country', 'date', 'dav', 'devoff', 'disks', 'fpga', 'fw', 'hdd', 'kd', 'kdsave', 'lang', 'modem', 'mouse', 'net', 'pcm', 'rev', 'sd', 'ui', 'vfd', 'vi53', 'video', 'wifi']);
   assert.match(rec.date, /^\d{4}-\d\d-\d\d$/);
-  assert.equal(e.ttl, 7 * 24 * 3600);
+  assert.equal(e.ttl, undefined);   // запись без срока: плату могут не включать месяцами
 });
 
 await check('тот же id дважды считается один раз', async () => {

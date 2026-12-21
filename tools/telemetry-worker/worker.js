@@ -1,12 +1,15 @@
 /* Приёмник анонимной статистики ComboLite (формат: doc/TELEMETRY.md).
  *
- * POST /v1/ping   плата раз в сутки шлёт JSON, запись живёт 7 суток;
+ * POST /v1/ping   плата раз в сутки шлёт JSON, запись плат хранится без срока (одна на плату);
  * GET  /v1/stats  публичный агрегат, группы меньше MIN_GROUP плат уходят в "other".
  *
  * Привязка KV: STATS. Зависимостей нет. */
 
 const MIN_GROUP = 5;
-const TTL = 7 * 24 * 3600;     // один id раз в сутки перезаписывает свой ключ, хранилище не растёт
+// Записи без срока: Вектор включают редко, и счёт «сколько плат всего» не должен забывать тех, кого неделю не включали.
+// Один id перезаписывает свой ключ, хранилище растёт только с числом плат.
+const ACTIVE_DAYS = 90;        // срезы по полям считаются по платам, выходившим на связь за этот срок
+const RECENT_DAYS = 30;        // отдельный счётчик «были на связи»
 const MAX_BODY = 1024;
 
 /* Ровно эти значения принимает схема; всё остальное 400. */
@@ -86,7 +89,7 @@ async function ping(request, env) {
   const text = JSON.stringify(rec);
   /* Запись дублируется в metadata: list() отдаёт её сразу, и /v1/stats
    * не делает по запросу на каждый ключ. */
-  await env.STATS.put('r:' + id, text, { expirationTtl: TTL, metadata: rec });
+  await env.STATS.put('r:' + id, text, { metadata: rec });
   return new Response(null, { status: 204 });
 }
 
@@ -103,14 +106,17 @@ export function fold(counts) {
 }
 
 async function stats(env) {
-  const recs = [];
+  const all = [];
   let cursor;
   do {
     const page = await env.STATS.list({ prefix: 'r:', cursor });
-    for (const k of page.keys) if (k.metadata) recs.push(k.metadata);
+    for (const k of page.keys) if (k.metadata) all.push(k.metadata);
     cursor = page.list_complete ? undefined : page.cursor;
   } while (cursor);
 
+  const since = n => new Date(Date.now() - n * 86400000).toISOString().slice(0, 10);
+  const recs = all.filter(r => r.date >= since(ACTIVE_DAYS));
+  const recent = all.filter(r => r.date >= since(RECENT_DAYS));
   const dims = { rev: 'by_rev', fw: 'by_fw', fpga: 'by_fpga', video: 'by_video',
     sd: 'by_sd', hdd: 'by_hdd', disks: 'by_disks', mouse: 'by_mouse', wifi: 'by_wifi', ui: 'by_ui', boot: 'by_boot', cable: 'by_cable', kd: 'by_kd', lang: 'by_lang', country: 'by_country' };
   const raw = {};
@@ -120,7 +126,7 @@ async function stats(env) {
     for (const [f, name] of Object.entries(dims)) raw[name][r[f]] = (raw[name][r[f]] || 0) + 1;
     for (const u of BOOLS) if (r[u] === true) usage[u]++;
   }
-  const res = { total: recs.length };
+  const res = { total: all.length, recent: recent.length, active: recs.length };
   for (const name of Object.values(dims)) res[name] = fold(raw[name]);
   res.usage = usage;
   return new Response(JSON.stringify(res), { status: 200, headers: json_headers });
