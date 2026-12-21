@@ -41,7 +41,8 @@ await check('годный ping даёт 204 и попадает в stats', async
   assert.equal((await post(env, good(), { country: 'DE' })).status, 204);
   const s = await stats(env);
   assert.equal(s.total, 1);
-  assert.equal(s.by_rev.other, 1);          // одна плата: группа меньше 5
+  assert.deepEqual(s.by_rev, { rev5: 1 });  // поля кроме страны показываются как есть
+  assert.deepEqual(s.by_country, { other: 1 });
 });
 
 await check('плохие поля отклонены (400)', async () => {
@@ -100,7 +101,7 @@ await check('страна из cf.country, без него "??"', async () => {
   assert.equal(JSON.parse(env.STATS.m.get('r:' + hex(3)).v).country, '??');
 });
 
-await check('группы меньше 5 уходят в other (в том числе страны), пагинация работает', async () => {
+await check('страны меньше 5 уходят в other, остальные поля как есть, пагинация работает', async () => {
   const env = { STATS: make_kv() };
   let n = 0;
   const add = (cnt, over, cc) => { for (let i = 0; i < cnt; i++) n++, env.STATS.m.set('r:' + hex(n), { v: '', meta: { ...(({ v, id, ...r }) => r)(good()), ...over, country: cc, date: '2026-12-21' } }); };
@@ -109,10 +110,10 @@ await check('группы меньше 5 уходят в other (в том чис
   add(2, { rev: 'rev2', fw: 'rare2' }, 'JP');
   const s = await stats(env);
   assert.equal(s.total, 11);
-  assert.deepEqual(s.by_rev, { rev5: 6, other: 5 });
+  assert.deepEqual(s.by_rev, { rev5: 6, rev4: 3, rev2: 2 });
   assert.deepEqual(s.by_country, { DE: 6, other: 5 });
   assert.deepEqual(s.by_fw['fab-Y8-440-g1234567'], 6);
-  assert.equal(s.by_fw.other, 5);
+  assert.equal(s.by_fw.rare, 3);
   assert.deepEqual(s.usage, { vfd: 11, pcm: 11, modem: 0, vi53: 11, auto: 0, devoff: 0, kdsave: 11, dav: 0 });
   const one = { STATS: make_kv() };
   await post(one, good(), { country: 'DE' });

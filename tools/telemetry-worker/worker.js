@@ -1,7 +1,7 @@
 /* Приёмник анонимной статистики ComboLite (формат: doc/TELEMETRY.md).
  *
  * POST /v1/ping   плата раз в сутки шлёт JSON, запись плат хранится без срока (одна на плату);
- * GET  /v1/stats  публичный агрегат, группы меньше MIN_GROUP плат уходят в "other".
+ * GET  /v1/stats  публичный агрегат; страны, где меньше MIN_GROUP плат, уходят в "other".
  *
  * Привязка KV: STATS. Зависимостей нет. */
 
@@ -127,7 +127,8 @@ async function stats(env) {
     for (const u of BOOLS) if (r[u] === true) usage[u]++;
   }
   const res = { total: all.length, recent: recent.length, active: recs.length };
-  for (const name of Object.values(dims)) res[name] = fold(raw[name]);
+  // Прячется только страна: по ней можно узнать человека. Остальные поля (ревизия, видеорежим и т. п.) ничего не выдают.
+  for (const name of Object.values(dims)) res[name] = name === 'by_country' ? fold(raw[name]) : raw[name];
   res.usage = usage;
   return new Response(JSON.stringify(res), { status: 200, headers: json_headers });
 }
