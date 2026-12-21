@@ -10,7 +10,14 @@
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif}
 a{color:var(--a)}
-.hero{background:linear-gradient(135deg,var(--a),var(--b));color:#fff;padding:44px 16px 84px}
+.hero{background:linear-gradient(135deg,var(--a),var(--b));color:#fff;padding:44px 16px 96px;text-align:center}
+.hero p{margin-left:auto!important;margin-right:auto!important}
+.odo{display:flex;justify-content:center;gap:8px;margin:30px 0 10px}
+.dg{width:62px;height:92px;border-radius:12px;background:linear-gradient(#1d2433 0 49%,#0f1420 51% 100%);color:#fff;font:700 64px/92px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;position:relative;box-shadow:0 8px 22px rgba(0,0,0,.28),inset 0 1px 0 rgba(255,255,255,.12)}
+.dg::after{content:"";position:absolute;left:0;right:0;top:50%;height:2px;background:rgba(0,0,0,.55)}
+.dg.z{color:rgba(255,255,255,.22)}
+.odol{font-size:16px;opacity:.92}
+@media(max-width:480px){.dg{width:46px;height:70px;font-size:48px;line-height:70px}}
 .wrap{max-width:1000px;margin:0 auto}
 .hero h1{margin:0;font-size:32px;letter-spacing:-.02em}
 .hero p{margin:8px 0 0;opacity:.88;max-width:640px}
@@ -44,6 +51,7 @@ a{color:var(--a)}
 <header class="hero"><div class="wrap">
 <h1>ComboLite: статистика</h1>
 <p>Анонимные данные плат, у которых включена статистика. Что именно отправляется и как отключить, написано в <a href="https://github.com/ekundo/combolite/blob/main/doc/TELEMETRY.md">TELEMETRY.md</a>.</p>
+<div class="odo" id="odo"></div><div class="odol">уникальных плат за 7 суток</div>
 </div></header>
 <div class="tiles" id="tiles"></div>
 <div class="grid" id="grid"></div>
@@ -96,10 +104,17 @@ function gauges(rows, total) {
   }).join('') + `</div>`;
 }
 const sum = g => Object.values(g || {}).reduce((a, b) => a + b, 0);
+function counter(n) {
+  const el = document.getElementById('odo'), len = Math.max(4, String(n).length);
+  const draw = v => { const s = String(v).padStart(len, '0'); el.innerHTML = [...s].map((c, i) => `<div class="dg${i < len - String(v).length ? ' z' : ''}">${c}</div>`).join('') };
+  const t0 = performance.now(), dur = Math.min(1800, 400 + n * 40);
+  const step = now => { const k = Math.min(1, (now - t0) / dur); draw(Math.round(n * (1 - Math.pow(1 - k, 3)))); if (k < 1) requestAnimationFrame(step) };
+  draw(0); requestAnimationFrame(step);
+}
 fetch(URL, { cache: 'no-cache' }).then(r => r.json()).then(s => {
+  counter(s.total);
   const top = (g) => { const e = Object.entries(g || {}).filter(([k]) => k !== 'other').sort((a, b) => b[1] - a[1])[0]; return e ? e[0] : '—' };
   document.getElementById('tiles').innerHTML =
-    `<div class="tile"><div class="v">${s.total}</div><div class="l">Уникальных плат за 7 суток</div></div>` +
     `<div class="tile"><div class="v">${s.usage && s.total ? Math.round(s.usage.pcm * 100 / s.total) : 0}%</div><div class="l">пользуются проигрывателем PCM</div></div>` +
     `<div class="tile"><div class="v">${s.usage && s.total ? Math.round(s.usage.vfd * 100 / s.total) : 0}%</div><div class="l">пользуются виртуальным дисководом</div></div>` +
     `<div class="tile"><div class="v">${Object.keys(s.by_country || {}).filter(k => k !== 'other' && k !== '??').length || '—'}</div><div class="l">стран с заметным числом плат</div></div>`;
