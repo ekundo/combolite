@@ -128,7 +128,7 @@ fetch(URL, { cache: 'no-cache' }).then(r => r.json()).then(s => {
   const u = Object.entries(s.usage || {}).map(([k, v]) => [USAGE[k] || k, v]);
   if (u.length) h += `<div class="card wide"><h2>Включено или использовалось</h2>${gauges(u, s.active)}</div>`;
   document.getElementById('grid').innerHTML = h;
-  document.getElementById('foot').textContent = 'Обновлено: ' + new Date().toLocaleString('ru') + '. «Прочие»: значения, которые встретились меньше чем у 5 плат, объединены, чтобы по таблице нельзя было узнать конкретную плату.';
+  document.getElementById('foot').textContent = 'Обновлено: ' + new Date().toLocaleString('ru') + '. Страны, где меньше 5 плат, объединены в «Прочие».';
 }).catch(() => { document.getElementById('foot').textContent = 'Данные недоступны.'; });
 </script>
 </body>
