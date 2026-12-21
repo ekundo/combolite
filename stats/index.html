@@ -41,8 +41,8 @@ const USAGE = { vfd: 'Виртуальный дисковод', pcm: 'Проиг
 const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 const bars = (rows, total) => rows.map(([k, v]) =>
   `<div class="row"><b title="${esc(k)}">${esc(k)}</b><div class="trk"><div class="fill" style="width:${total ? v * 100 / total : 0}%"></div></div><span class="n">${v}</span></div>`).join('');
-fetch(URL).then(r => r.json()).then(s => {
-  document.getElementById('total').textContent = s.total + ' плат';
+fetch(URL, { cache: 'no-cache' }).then(r => r.json()).then(s => {
+  document.getElementById('total').textContent = 'Уникальных плат: ' + s.total;
   document.getElementById('upd').textContent = 'Обновлено: ' + new Date().toLocaleString('ru');
   let h = '';
   for (const [key, title] of TITLES) {
