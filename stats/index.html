@@ -1,0 +1,59 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ComboLite: статистика</title>
+<style>
+:root{--bg:#fff;--fg:#1f2328;--mut:#656d76;--bar:#2f6fd0;--trk:#e8ecf0;--ln:#d8dee4}
+@media(prefers-color-scheme:dark){:root{--bg:#0d1117;--fg:#e6edf3;--mut:#8b949e;--bar:#58a6ff;--trk:#21262d;--ln:#30363d}}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.5 system-ui,sans-serif}
+main{max-width:900px;margin:0 auto;padding:24px 16px 48px}
+h1{font-size:28px;margin:0 0 4px}h2{font-size:18px;margin:0 0 10px}
+.mut{color:var(--mut);font-size:14px}
+.total{font-size:44px;font-weight:600;margin:16px 0 0}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(380px,1fr));gap:16px;margin-top:24px}
+.card{border:1px solid var(--ln);border-radius:8px;padding:14px 16px}
+.row{display:grid;grid-template-columns:110px 1fr 44px;gap:8px;align-items:center;margin:4px 0;font-size:14px}
+.row b{font-weight:400;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.trk{background:var(--trk);border-radius:3px;height:12px}.fill{background:var(--bar);height:12px;border-radius:3px}
+.n{text-align:right;font-variant-numeric:tabular-nums}
+</style>
+</head>
+<body>
+<main>
+<h1>ComboLite: статистика</h1>
+<div class="mut">Анонимные данные плат, у которых включена статистика. Состав и условия: <a href="https://github.com/ekundo/combolite/blob/main/doc/TELEMETRY.md">TELEMETRY.md</a>. Плат за последние 7 суток; группы меньше 5 плат объединены в «other».</div>
+<div class="total" id="total">…</div><div class="mut" id="upd"></div>
+<div class="grid" id="grid"></div>
+</main>
+<script>
+const URL = 'https://combolite-telemetry.ekundo.workers.dev/v1/stats';
+const TITLES = [
+  ['by_rev', 'Ревизия платы'], ['by_fw', 'Версия прошивки'], ['by_fpga', 'ПЛИС'], ['by_country', 'Страна'],
+  ['by_video', 'Видеорежим'], ['by_ui', 'Интерфейс по умолчанию'], ['by_boot', 'Загрузчик'],
+  ['by_sd', 'Размер SD-карты'], ['by_hdd', 'Режим винта'], ['by_disks', 'Дискет в папке fdd'],
+  ['by_mouse', 'Мышь'], ['by_wifi', 'Сигнал Wi-Fi'], ['by_cable', 'Шлейф дисковода'], ['by_kd', 'Образов квазидиска'],
+  ['by_lang', 'Язык SETUP.COM'],
+];
+const USAGE = { vfd: 'Виртуальный дисковод', pcm: 'Проигрыватель PCM', modem: 'Модем', vi53: 'Эмуляция ВИ53',
+  auto: 'Автозапуск', devoff: 'Отключены устройства', kdsave: 'Запись квазидиска на карту', dav: 'WebDAV' };
+const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const bars = (rows, total) => rows.map(([k, v]) =>
+  `<div class="row"><b title="${esc(k)}">${esc(k)}</b><div class="trk"><div class="fill" style="width:${total ? v * 100 / total : 0}%"></div></div><span class="n">${v}</span></div>`).join('');
+fetch(URL).then(r => r.json()).then(s => {
+  document.getElementById('total').textContent = s.total + ' плат';
+  document.getElementById('upd').textContent = 'Обновлено: ' + new Date().toLocaleString('ru');
+  let h = '';
+  for (const [key, title] of TITLES) {
+    const g = s[key]; if (!g) continue;
+    const rows = Object.entries(g).sort((a, b) => b[1] - a[1]);
+    if (rows.length) h += `<div class="card"><h2>${title}</h2>${bars(rows, s.total)}</div>`;
+  }
+  const u = Object.entries(s.usage || {}).map(([k, v]) => [USAGE[k] || k, v]);
+  if (u.length) h += `<div class="card"><h2>Включено или использовалось</h2>${bars(u, s.total)}</div>`;
+  document.getElementById('grid').innerHTML = h;
+}).catch(() => { document.getElementById('total').textContent = 'данные недоступны'; });
+</script>
+</body>
+</html>
